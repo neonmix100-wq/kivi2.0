@@ -221,7 +221,8 @@ fallback_local_and_warn`.
 | Скилл | Категория | Права из `skill.yaml` | Что делает |
 |---|---|---|---|
 | `time_date` | system | tools: —, risk: safe | Время и дата по Новосибирску |
-| `file_search` | files | fs: `D:\Kivi\data`, `D:\Kivi\skills`; tool `fs_list`; safe | Поиск файлов по имени |
+| `file_search` | files | fs: `D:\Kivi\data`, `D:\Kivi\skills`; tool `fs_list`; safe | Поиск файлов по имени в проекте |
+| `files` | files | fs: `Downloads`, `Documents`, `Desktop`, `D:\`; tools `open_path`, `fs_move`, `confirm`; risk: confirm | Найти, открыть, последние документы, разложить загрузки |
 | `assistant_volume` | system | tool `self_volume`; safe | Своя громкость Киви |
 | `recall` | data | fs: `D:\Kivi\memory`; tools `fs_read`, `reminders_read`, `llm_intent`; safe | Расписание и открытые задачи |
 | `remember` | data | fs: `D:\Kivi\memory`; tool `self_memory`; safe | Факт/событие/задача/предпочтение |
@@ -269,7 +270,7 @@ fallback_local_and_warn`.
 | `brain` | orchestrator/tiers cheap/coder/vision/strong, routing (`chat`/`intent`/`compose`/`summarize`/`memory` → **cheap**; `code` → opencode_cli; `vision` → vision), escalation cheap→coder→strong (3→2), `budget.monthly_rub: 3000`, `warn_at: 0.8`, `per_turn_warn_rub: 0.5`, `timezone: Asia/Novosibirsk` | LLM-маршруты и деньги |
 | `brain.local` | `model: qwen3-14b-instruct-q4_k_m`, `ctx: 8192`, `gpu_layers: all` | Резервный локальный профиль |
 | `tts` | `primary: polza_gemini`, `google/gemini-3.8-flash-tts`, `voice: Leda`, `streaming: true`, `base64_response: true`, `audio_format: mp3` | Голос; голос менять нельзя |
-| `skills` | `dir: skills`, `installed_dir: skills/installed`, auto-disable 3, timeout 30 с; browser/vision/music/telegram/home/rag | Реестр и политика скиллов |
+| `skills` | `dir: skills`, `installed_dir: skills/installed`, auto-disable 3, timeout 30 с; `files_roots` (Downloads/Documents/Desktop/D:\), `files_exclude` (.env, *.db, node_modules, .git, Windows, Program Files); browser/vision/music/telegram/home/rag | Реестр, политика и файловые корни |
 | `planner` | `strategy: llm_with_fallback`, `catalog_max_tokens: 600`, `fallback_on_parse_error: true` | Планировщик умений |
 | `gap_closer` | `min_frequency: 3`, `reactivate_threshold: 0.7`, `compose_enabled: true`, `ask_enabled: true` | Закрытие пробелов |
 | `search` | `enabled: true`, `max_results: 3`, `timeout_s: 15`, `fact_keywords` (кто/что/когда/…) | DuckDuckGo |
@@ -402,7 +403,7 @@ timeout 300 с.
   фразы завершения; пауза/возобновление прослушки (`loop.paused`).
 - [x] **Эхо-гейт:** корреляция с playback reference; динамический выбор выхода
   по имени/default; один playback lock и уникальные temp-файлы.
-- [x] **Скиллы:** `time_date`, `file_search`, `assistant_volume`, `recall`,
+- [x] **Скиллы:** `time_date`, `file_search`, `files`, `assistant_volume`, `recall`,
   `remember`, `reminders`, `tasks_list`, `listen_control`, `memory_manage`,
   `capabilities`.
 - [x] **Память и рутина:** markdown-vault, SQLite-сессии, рефлексия, targeted recall,
@@ -517,6 +518,15 @@ timeout 300 с.
   UI-форма «Добавить событие» шлёт `add_schedule {days,start,end,what}`,
   сервер нормализует тем же модулем и список показывает канон.
 - Напоминания: дата/время парсятся с днём; прошедшее время переносится корректно.
+- Файловый скилл `files` (`kivi/skills/broker.py` + `skills/files/`): roots из
+  `skills.files_roots`, исключения `skills.files_exclude`; `fs_find` — os.walk
+  глубиной ≤4, fnmatch/подстрока без учёта регистра; `fs_recent` — по mtime;
+  `open_path` — `os.startfile` только внутри roots и не exclude; `fs_move` —
+  только внутри roots, без перезаписи (`_1`, `_2`). Слова «найди/где/открой
+  файл», «последние документы», «разложи загрузки» планировщик маршрутизирует
+  в `files` без LLM. `organize` сначала показывает confirm-карточку, затем
+  раскладывает загрузки в docs/images/archives/installers/video/audio и
+  отчитывается числом файлов; без подтверждения не двигает ничего.
 - `memory_manage`: перед очисткой/удалением обязательный `confirm`; без UI/отмены
   ничего не удаляется.
 - Тест-раннер: только whitelist `tests/smoke_*.py`; путь/имя вне списка

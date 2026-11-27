@@ -1,0 +1,38 @@
+name: files
+version: "1.0.0"
+description: "Файлы: найти, открыть, последние, разложить загрузки по папкам"
+category: files
+triggers:
+  - найди файл
+  - найти файл
+  - где файл
+  - открой файл
+  - открой документ
+  - покажи последние документы
+  - разложи загрузки
+  - разложи файлы по папкам
+intents:
+  - найти файл по имени
+  - открыть найденный файл
+  - показать недавние файлы
+  - разложить файлы по папкам
+requires:
+  python: ">=3.12"
+  binaries: []
+  env: []
+  hardware: []
+permissions:
+  network: []
+  filesystem:
+    - "C:\\Users\\minea\\Downloads"
+    - "C:\\Users\\minea\\Documents"
+    - "C:\\Users\\minea\\Desktop"
+    - "D:\\"
+  tools: [open_path, fs_move, confirm]
+  risk: confirm
+entry: "handler.py:handle"
+enabled: true
+source:
+  kind: builtin
+  repo: ""
+  commit: ""

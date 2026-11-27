@@ -171,6 +171,14 @@ skills:
   installed_dir: "skills/installed"
   auto_disable_after_fails: 3
   call_timeout_s: 30
+  # Где скиллу files разрешено искать/открывать/раскладывать файлы.
+  files_roots:
+    - "C:\\Users\\minea\\Downloads"
+    - "C:\\Users\\minea\\Documents"
+    - "C:\\Users\\minea\\Desktop"
+    - "D:\\"
+  # Пропускать всегда: секреты, базы, служебные и системные папки.
+  files_exclude: [".env", "*.db", "node_modules", ".git", "Windows", "Program Files"]
   browser: {engine: chrome_extension, actions: read_and_act}
   vision: {mode: on_demand}
   music: {provider: yandex_desktop, control: smtc, search: unofficial_api}

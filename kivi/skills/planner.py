@@ -52,6 +52,30 @@ DEFAULT_STRATEGY = "llm_with_fallback"
 PLAN_CACHE_MAX = 50  # повторный одинаковый запрос не должен стоить planner-вызова
 # Поправки зависят от предыдущей пары реплик — их кэшируем с историей в ключе.
 CORRECTION_HINTS = ("я просил", "я просила", "а не", "не то", "опять", "снова", "поправ")
+# Файловые команды маршрутизируем без LLM: триггеры однозначные.
+FILE_ROUTES: tuple[tuple[str, str], ...] = (
+    ("разложи файлы по папкам", "organize"),
+    ("покажи последние документы", "recent"),
+    ("разложи загрузки", "organize"),
+    ("открой документ", "open"),
+    ("найди файл", "find"),
+    ("найти файл", "find"),
+    ("открой файл", "open"),
+    ("где файл", "find"),
+    ("последние документы", "recent"),
+)
+_FILE_STOP_WORDS = (
+    "найди", "найти", "файл", "файлы", "где", "открой", "открыть", "документ",
+    "документы", "покажи", "последние", "недавние", "разложи", "загрузки",
+    "папкам", "пожалуйста", "мне", "мой", "мои", "лежит", "лежат",
+)
+
+
+def _file_query(command: str, phrase: str) -> str:
+    """Имя файла из фразы: убрать триггер и служебные слова."""
+    text = command.lower().replace("ё", "е").replace(phrase, " ")
+    words = [word for word in text.split() if word not in _FILE_STOP_WORDS]
+    return " ".join(words).strip(" .,!?:;«»\"'")
 
 
 def _planner_config() -> dict[str, Any]:
@@ -112,7 +136,7 @@ class Planner:
         self._plan_cache: dict[str, dict[str, Any]] = {}
 
     def _fast_plan(self, command: str) -> dict[str, Any] | None:
-        """Правило без LLM только для мета-вопросов о себе -> capabilities.
+        """Правила без LLM: мета-вопросы и однозначные файловые команды.
 
         Курс/погода fast-правил НЕ имеют: сущности извлекает LLM-планировщик,
         иначе жадные триггеры отвечают не про ту валюту/монету.
@@ -129,6 +153,26 @@ class Planner:
                     "route": "skill",
                     "gap_id": None,
                 }
+        lowered = command.lower().replace("ё", "е")
+        for phrase, action in FILE_ROUTES:
+            if phrase not in lowered:
+                continue
+            manifest = self.registry.get("files")
+            if manifest is None or not manifest.enabled:
+                return None
+            logger.info("планировщик: файлы -> {} (без LLM)", action)
+            return {
+                "skill": manifest,
+                "args": {
+                    "action": action,
+                    "query": _file_query(command, phrase),
+                    "command": command,
+                },
+                "missing": [],
+                "source": "fast",
+                "route": "skill",
+                "gap_id": None,
+            }
         return None
 
     def match(self, command: str) -> tuple[SkillManifest, dict[str, Any]] | None:

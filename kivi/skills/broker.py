@@ -19,8 +19,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -36,9 +38,12 @@ __all__ = [
     "MAX_HTTP_BYTES",
     "MAX_LIST_ENTRIES",
     "MAX_READ_BYTES",
+    "MAX_WALK_DEPTH",
     "PermissionDenied",
     "SkillContext",
     "TZ_NAME",
+    "configured_file_excludes",
+    "configured_file_roots",
     "project_timezone",
     "set_listen_callback",
     "set_overlay_service",
@@ -50,6 +55,15 @@ HTTP_TIMEOUT_DEFAULT = 15.0
 MAX_HTTP_BYTES = 1_000_000  # 1 МБ на ответ сети
 MAX_READ_BYTES = 1_000_000  # 1 МБ на чтение файла
 MAX_LIST_ENTRIES = 5000  # предохранитель от обхода огромных папок
+MAX_WALK_DEPTH = 4  # глубина поиска файлов от корня
+MAX_SCAN_ENTRIES = 20000  # предохранитель от гигантских деревьев (D:\)
+DEFAULT_FILE_ROOTS = (
+    r"C:\Users\minea\Downloads",
+    r"C:\Users\minea\Documents",
+    r"C:\Users\minea\Desktop",
+    "D:\\",
+)
+DEFAULT_FILE_EXCLUDES = (".env", "*.db", "node_modules", ".git", "Windows", "Program Files")
 _DB_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 _listen_callback: Callable[[bool], object] | None = None
 _overlay_service: Any | None = None
@@ -72,6 +86,31 @@ def set_vision_router(router: Any | None) -> None:
     """Подключить Router ядра для skills/screen_look."""
     global _vision_router
     _vision_router = router
+
+
+def _skills_config() -> dict[str, Any]:
+    """Секция skills из config.yaml (пусто при ошибке)."""
+    try:
+        from kivi.config import get_settings
+
+        return dict(get_settings().section("skills") or {})
+    except Exception as exc:  # noqa: BLE001 - конфиг не должен ломать брокера
+        logger.debug("брокер: skills.* не прочитан: {}", exc)
+        return {}
+
+
+def configured_file_roots() -> list[str]:
+    """Разрешённые корни для файлового скилла (config skills.files_roots)."""
+    raw = _skills_config().get("files_roots")
+    items = raw if isinstance(raw, list) and raw else list(DEFAULT_FILE_ROOTS)
+    return [" ".join(str(item).split()) for item in items if str(item).strip()]
+
+
+def configured_file_excludes() -> list[str]:
+    """Шаблоны исключений (config skills.files_exclude)."""
+    raw = _skills_config().get("files_exclude")
+    items = raw if isinstance(raw, list) and raw else list(DEFAULT_FILE_EXCLUDES)
+    return [str(item).strip().lower() for item in items if str(item).strip()]
 
 
 def project_timezone() -> timezone | ZoneInfo:
@@ -143,9 +182,18 @@ class SkillContext:
         base = os.path.normcase(str(prefix)).rstrip("\\/")
         return target == base or target.startswith(base + os.sep)
 
-    def _check_fs(self, path: str | Path, tool: str) -> Path:
-        """Проверить инструмент, запретные пути и префикс из permissions.filesystem."""
-        self._require_tool(tool)
+    @staticmethod
+    def _excluded_name(name: str, excludes: list[str]) -> bool:
+        """Имя папки/файла под исключение (case-insensitive) или скрытое."""
+        lowered = str(name or "").lower()
+        if lowered.startswith("."):
+            return True
+        return any(fnmatch(lowered, pattern) for pattern in excludes)
+
+    def _check_fs(self, path: str | Path, tool: str | None) -> Path:
+        """Проверить инструмент (если задан), запретные пути и префикс."""
+        if tool is not None:
+            self._require_tool(tool)
         resolved = self._resolve_path(path)
         reason = self._secret_reason(resolved)
         if reason is not None:
@@ -271,6 +319,157 @@ class SkillContext:
                     continue
                 files.append(str(candidate))
         return sorted(files)
+
+    def file_roots(self) -> list[str]:
+        """Разрешённые корни файлового скилла, отфильтрованные по permissions."""
+        allowed: list[str] = []
+        for root in configured_file_roots():
+            resolved = self._resolve_path(root)
+            if any(
+                self._within(resolved, self._resolve_path(prefix))
+                for prefix in self.manifest.permissions.filesystem
+            ):
+                allowed.append(str(resolved))
+        if allowed:
+            return allowed
+        # Свой манифест/тесты: берём объявленные в permissions префиксы.
+        return [str(self._resolve_path(item)) for item in self.manifest.permissions.filesystem]
+
+    @staticmethod
+    def _entry(path: Path) -> dict[str, Any]:
+        try:
+            stat = path.stat()
+        except OSError:
+            stat = None
+        return {
+            "path": str(path),
+            "name": path.name,
+            "mtime": float(stat.st_mtime) if stat is not None else 0.0,
+            "size": int(stat.st_size) if stat is not None else 0,
+        }
+
+    @staticmethod
+    def _name_matches(name: str, query: str) -> bool:
+        lowered = name.lower()
+        if any(char in query for char in "*?["):
+            return fnmatch(lowered, query)
+        return query in lowered
+
+    def fs_find(
+        self,
+        query: str,
+        roots: list[str] | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Найти файлы по имени: os.walk, глубина ≤4, exclude/hidden пропускаются."""
+        text = " ".join(str(query or "").lower().split())
+        if not text:
+            raise ValueError("fs_find: пустой запрос")
+        limit_value = max(1, min(50, int(limit)))
+        excludes = configured_file_excludes()
+        selected_roots = roots if roots is not None else self.file_roots()
+        allowed_roots = [self._check_fs(root, None) for root in selected_roots]
+        found: list[dict[str, Any]] = []
+        scanned = 0
+        for root in allowed_roots:
+            if not root.is_dir():
+                continue
+            root_depth = len(root.parts)
+            stop = False
+            for dirpath, dirnames, filenames in os.walk(root):
+                current = Path(dirpath)
+                depth = len(current.parts) - root_depth
+                if depth > MAX_WALK_DEPTH:
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [
+                    name
+                    for name in sorted(dirnames)
+                    if depth < MAX_WALK_DEPTH
+                    and not self._excluded_name(name, excludes)
+                ]
+                for name in sorted(filenames):
+                    scanned += 1
+                    if scanned > MAX_SCAN_ENTRIES:
+                        stop = True
+                        break
+                    candidate = current / name
+                    if self._excluded_name(name, excludes):
+                        continue
+                    if self._secret_reason(candidate) is not None:
+                        continue
+                    if not self._name_matches(name, text):
+                        continue
+                    found.append(self._entry(candidate))
+                if stop:
+                    break
+            if stop:
+                break
+        found.sort(key=lambda item: (-item["mtime"], item["name"].lower()))
+        return found[:limit_value]
+
+    def fs_recent(self, root: str, n: int = 5) -> list[dict[str, Any]]:
+        """Последние файлы в папке (только верхний уровень), по mtime."""
+        resolved = self._check_fs(root, None)
+        if not resolved.is_dir():
+            raise NotADirectoryError(f"не папка: {resolved}")
+        excludes = configured_file_excludes()
+        items: list[dict[str, Any]] = []
+        for candidate in resolved.iterdir():
+            if not candidate.is_file():
+                continue
+            if self._excluded_name(candidate.name, excludes):
+                continue
+            if self._secret_reason(candidate) is not None:
+                continue
+            items.append(self._entry(candidate))
+        items.sort(key=lambda item: item["mtime"], reverse=True)
+        return items[: max(1, int(n))]
+
+    def open_path(self, path: str | Path) -> str:
+        """Открыть файл системным приложением; только внутри roots и не exclude."""
+        resolved = self._check_fs(path, "open_path")
+        excludes = configured_file_excludes()
+        if self._excluded_name(resolved.name, excludes):
+            raise PermissionDenied(f"путь {resolved} в списке skills.files_exclude")
+        if not resolved.is_file():
+            raise FileNotFoundError(f"файл не найден: {resolved}")
+        if os.name != "nt":
+            raise RuntimeError("open_path поддерживается только на Windows")
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
+        logger.info("скилл {}: открыл {}", self.name, resolved)
+        return str(resolved)
+
+    @staticmethod
+    def _free_target(target: Path) -> Path:
+        """Не перезаписывать: при занятом имени добавить _1, _2, …"""
+        if not target.exists():
+            return target
+        for index in range(1, 1000):
+            candidate = target.with_name(f"{target.stem}_{index}{target.suffix}")
+            if not candidate.exists():
+                return candidate
+        raise RuntimeError(f"не нашла свободное имя для {target.name}")
+
+    def fs_move(self, src: str | Path, dst: str | Path) -> str:
+        """Переместить файл/папку внутри roots; существующее не перезаписывается."""
+        source = self._check_fs(src, "fs_move")
+        destination = self._check_fs(dst, "fs_move")
+        excludes = configured_file_excludes()
+        if self._excluded_name(source.name, excludes):
+            raise PermissionDenied(f"путь {source} в списке skills.files_exclude")
+        if not source.exists():
+            raise FileNotFoundError(f"нет источника: {source}")
+        if source.is_dir() and self._within(destination, source):
+            raise PermissionDenied("нельзя переместить папку внутрь самой себя")
+        target = destination
+        if destination.is_dir() or str(dst).endswith(("\\", "/")):
+            target = destination / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target = self._free_target(target)
+        shutil.move(str(source), str(target))
+        logger.info("скилл {}: переместил {} -> {}", self.name, source, target)
+        return str(target)
 
     # --- своя громкость ---
 
