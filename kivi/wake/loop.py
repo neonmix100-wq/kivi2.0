@@ -245,6 +245,7 @@ class WakeLoop:
             self.vad.set_input_samplerate(self.capture.samplerate)
             self.recorder.set_input_samplerate(self.capture.samplerate)
             self.capture.on_device_changed = self._on_capture_device_changed
+            self.capture.on_notice = self._on_capture_notice
         self.router = router
         self.speak_fn = speak_fn or _default_speak
         # Ответы скиллов кэшируются по тексту (без лимита длины).
@@ -462,6 +463,16 @@ class WakeLoop:
             "аудио: вход сменился на [{}] {} ({})", device_index, device_name, reason
         )
 
+    def _on_capture_notice(self, text: str) -> None:
+        """Неудачный hot-swap: тост в UI (WARNING уже пишет CaptureHub)."""
+        api = getattr(self, "api", None)
+        if api is None:
+            return
+        try:
+            api.broadcast({"event": "info", "text": str(text)})
+        except Exception as exc:  # noqa: BLE001 - тост не должен ронять цикл
+            wake_log.debug("api: тост аудио не отправлен: {}", exc)
+
     def run(
         self,
         *,
@@ -475,7 +486,10 @@ class WakeLoop:
         clock_set = False
         started_at = time.monotonic()
 
-        self.capture.start()
+        try:
+            self.capture.start()
+        except Exception as exc:  # noqa: BLE001 - микрофон не должен ронять цикл
+            wake_log.error("прослушка: захват не запущен: {}", exc)
         self.vad.reset()
         active_generation = getattr(self.capture, "generation", None)
         wake_log.info(
@@ -508,7 +522,12 @@ class WakeLoop:
                     active_generation = getattr(self.capture, "generation", None)
                     continue
 
-                generation, block = self._capture_next(0.2)
+                try:
+                    generation, block = self._capture_next(0.2)
+                except Exception as exc:  # noqa: BLE001 - ошибка capture не роняет цикл
+                    wake_log.warning("прослушка: очередь захвата: {}", exc)
+                    time.sleep(0.2)
+                    continue
                 current_generation = getattr(self.capture, "generation", generation)
                 if (
                     active_generation is not None
@@ -525,8 +544,7 @@ class WakeLoop:
                     wake_log.info("прослушка: устройство сменилось — состояние сброшено")
                     continue
                 if block is None:
-                    if not self.capture.is_running:
-                        break
+                    # Пустая очередь — ждём: watchdog сам поднимет поток.
                     continue
                 if generation is not None and generation != current_generation:
                     continue  # кадр старого устройства

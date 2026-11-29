@@ -173,7 +173,7 @@ fallback_local_and_warn`.
 | `kivi/audio/devices.py` | DeviceManager: WASAPI-список, live-дефолт, ручной пин, watcher hotplug |
 | `kivi/audio/windows_default.py` | Live-дефолт Windows через COM IMMDeviceEnumerator (ctypes) |
 | `kivi/audio/capture.py` | Фасад захвата: `AudioCapture = CaptureHub` |
-| `kivi/audio/capture_hub.py` | CaptureHub: единственный владелец InputStream, очередь кадров, hot-swap pause/ack |
+| `kivi/audio/capture_hub.py` | CaptureHub: WASAPI-only, open-before-close hot-swap, sr-цепочка, watchdog |
 | `kivi/audio/vad.py` | Silero VAD на CPU, границы речи |
 | `kivi/audio/recorder.py` | Сбор utterance и pre-roll |
 | `kivi/audio/output.py` | Выбор выхода по имени/default, playback lock |
@@ -413,10 +413,13 @@ timeout 300 с.
   перезапуска, смена дефолта в Windows сбрасывает пин.
 - [x] **Безопасный hot-swap:** CaptureHub — единственный владелец InputStream;
   callback только кладёт кадры в очередь (drop-oldest), consumer читает
-  `hub.frames`; смена устройства идёт через pause → ack → stop → close → open,
-  generation отбрасывает старые кадры. Смена выхода не убивает текущий play,
-  ошибки вывода логируются и не роняют ядро. Тесты `smoke_hotswap`,
-  `smoke_device_stress`.
+  `hub.frames`. Смена входа: pause → ack → **open нового** (native → 48000 →
+  44100, только WASAPI) → close старого → generation+1. Если новый и системный
+  вход не открылись, старый поток остаётся живым, generation не меняется,
+  WARNING + тост «Не удалось открыть …, осталась на …». WDM-KS/не-WASAPI id
+  отклоняются до open; watchdog поднимает system-вход только если поток реально
+  умер; boot-события откладываются и debounce 500 мс. Тесты `smoke_hotswap`,
+  `smoke_hotswap2`, `smoke_device_stress`.
 - [x] **Скиллы:** `time_date`, `file_search`, `files`, `assistant_volume`, `recall`,
   `remember`, `reminders`, `tasks_list`, `listen_control`, `memory_manage`,
   `capabilities`.

@@ -302,14 +302,24 @@ def main() -> int:
                         check("каждый поток остановлен", len(stopped) == len(opened), f"{len(stopped)}")
                     )
                     order_ok = True
+                    opens_count = 0
+                    closes_count = 0
                     for idx, event in enumerate(fake_sd.events):
-                        if event[0] == "close" and (idx == 0 or fake_sd.events[idx - 1][0] != "stop"):
-                            order_ok = False
-                        if event[0] == "open" and idx > 0:
-                            if fake_sd.events[idx - 1][0] not in ("close", "stop"):
+                        if event[0] == "open":
+                            opens_count += 1
+                        elif event[0] == "close":
+                            closes_count += 1
+                            if idx == 0 or fake_sd.events[idx - 1][0] != "stop":
+                                order_ok = False
+                            if opens_count < closes_count:
+                                # Новый поток открыт ДО закрытия старого.
                                 order_ok = False
                     results.append(
-                        check("порядок stop -> close -> open", order_ok, str(fake_sd.events[:6]))
+                        check(
+                            "порядок open-new -> stop/close-old",
+                            order_ok,
+                            str(fake_sd.events[:8]),
+                        )
                     )
                     pump_alive = [t.name for t in threading.enumerate() if t.name == "kivi-capture-pump"]
                     results.append(

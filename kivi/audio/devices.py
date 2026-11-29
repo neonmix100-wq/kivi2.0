@@ -54,12 +54,20 @@ class DeviceManager:
         return "capture" if str(kind).lower() == "input" else "render"
 
     @staticmethod
-    def _device_entry(index: int, info: dict[str, Any], name: str) -> dict[str, Any]:
+    def _device_entry(
+        index: int, info: dict[str, Any], name: str, hostapi: str = ""
+    ) -> dict[str, Any]:
         try:
             sr = int(round(float(info.get("default_samplerate") or 0)))
         except (TypeError, ValueError):
             sr = 0
-        return {"id": int(index), "name": name, "sr": sr, "is_default": False}
+        return {
+            "id": int(index),
+            "name": name,
+            "sr": sr,
+            "hostapi": str(hostapi or ""),
+            "is_default": False,
+        }
 
     def _wasapi_indices(self) -> set[int]:
         """Индексы host API, в имени которых есть WASAPI (MME/DS/WDM-KS — нет)."""
@@ -83,6 +91,10 @@ class DeviceManager:
         except Exception as exc:  # noqa: BLE001 - нет PortAudio/устройств
             raise RuntimeError(f"аудио: enumerate недоступен: {exc}") from exc
         wasapi = self._wasapi_indices()
+        try:
+            hostapis = list(sd.query_hostapis())
+        except Exception:  # noqa: BLE001 - имя hostapi не критично для списка
+            hostapis = []
         default_name = windows_default_name(flow)
         default_norm = self._norm(default_name)
         items: list[dict[str, Any]] = []
@@ -106,6 +118,9 @@ class DeviceManager:
                 continue  # дедупликация по имени: первый wins
             seen.add(norm)
             item = self._device_entry(index, info, name)
+            api_index = int(info.get("hostapi", -1))
+            if 0 <= api_index < len(hostapis):
+                item["hostapi"] = str(hostapis[api_index].get("name") or "")
             item["is_default"] = bool(default_norm) and norm == default_norm
             items.append(item)
         items.sort(key=lambda item: (0 if item["is_default"] else 1, item["name"].casefold()))
