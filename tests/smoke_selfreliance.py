@@ -29,7 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import kivi.skills.broker as broker_module
 import kivi.skills.search as search_mod
 import kivi.wake.loop as loop_module
-from kivi.brain.selfmodel import build_manifest, is_meta_question
+from kivi.brain.selfmodel import build_manifest, is_capabilities_list_question
 from kivi.config import get_settings
 from kivi.log import setup_logging
 from kivi.skills.broker import PermissionDenied, SkillContext
@@ -389,9 +389,12 @@ def main() -> int:
             search_mod.search_web = original_search  # type: ignore[assignment]
             search_mod.fetch_page = original_fetch  # type: ignore[assignment]
 
-        print("\n--- 6) мета-вопрос -> capabilities (без LLM) ---")
-        question = "что тебе требуется чтобы был доступ к поиску?"
-        ok &= check("вопрос распознан как мета", is_meta_question(question))
+        print("\n--- 6) точный список умений -> capabilities (без LLM) ---")
+        question = "что ты умеешь?"
+        ok &= check("вопрос распознан как exact list", is_capabilities_list_question(question))
+        ok &= check("контекстный вопрос НЕ список", not is_capabilities_list_question(
+            "что тебе требуется чтобы был доступ к поиску?"
+        ))
         gaps = GapLog(TMP / f"{token}_gaps.db")
         planner = Planner(
             registry=registry,
@@ -406,11 +409,24 @@ def main() -> int:
         ok &= check("источник плана fast", plan.get("source") == "fast")
         meta_reply = invoke(plan["skill"], plan.get("args") or {}, registry=registry)
         print(f"    ответ: {meta_reply!r}")
-        ok &= check("ответ про доступ есть", "доступ" in meta_reply.lower(), meta_reply)
+        ok &= check("ответ содержит список умений", "умею" in meta_reply.lower(), meta_reply)
+
+        contextual = "что тебе требуется чтобы был доступ к поиску?"
+        context_plan = planner.plan(contextual)
+        context_skill = getattr(context_plan.get("skill"), "name", None)
+        print(f"    контекстный план: {context_skill}, route={context_plan.get('route')}")
         ok &= check(
-            "нет выдуманного «нет доступа к сети»",
-            "нет доступа" not in meta_reply.lower(),
-            meta_reply,
+            "контекстный мета-вопрос -> chat, не capabilities",
+            context_skill is None and context_plan.get("route") == "chat",
+            str(context_plan),
+        )
+        contextual_reply = invoke(
+            plan["skill"], {"command": contextual}, registry=registry
+        )
+        ok &= check(
+            "capabilities не отдаёт манифест на контекстный вопрос",
+            "Сейчас умею" not in contextual_reply,
+            contextual_reply,
         )
 
         facts_plan = planner.plan("курс доллара к рублю")
@@ -418,8 +434,8 @@ def main() -> int:
         # Жадных keyword-правил больше нет: курс решает LLM-планировщик,
         # поэтому при недоступной LLM здесь не должно быть fast-маршрута facts.
         ok &= check(
-            "курс не уходит в facts по keyword (нет fast)",
-            facts_plan.get("source") != "fast" and facts_name is None,
+            "курс не уходит в facts по fast-keyword",
+            facts_plan.get("source") != "fast",
             f"source={facts_plan.get('source')}, skill={facts_name}",
         )
 

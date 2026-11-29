@@ -17,9 +17,13 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "CAPABILITIES_LIST_TRIGGERS",
+    "CONTEXTUAL_SELF_MARKERS",
     "MANIFEST_HEADER",
     "META_TRIGGERS",
     "build_manifest",
+    "is_capabilities_list_question",
+    "is_contextual_self_question",
     "is_meta_question",
     "meta_answer",
 ]
@@ -67,6 +71,77 @@ META_TRIGGERS: tuple[str, ...] = (
 )
 
 _META_TOPICS = ("поиск", "интернет", "сеть", "погод", "курс", "умеешь", "можешь")
+
+# Только точный запрос списка умений уходит в capabilities. Контекстные
+# жалобы/вопросы («почему не можешь», «что мешает») — это chat.
+CAPABILITIES_LIST_TRIGGERS: tuple[str, ...] = (
+    "что ты умеешь",
+    "что умеешь",
+    "что ты можешь",
+    "что можешь",
+    "твои возможности",
+    "список умений",
+    "список возможностей",
+    "какие у тебя возможности",
+    "какие возможности",
+    "покажи возможности",
+    "перечисли умения",
+    "перечисли возможности",
+)
+_CAPABILITIES_BLOCKERS = (
+    "почему",
+    "зачем",
+    "не можешь",
+    "не умеешь",
+    "мешает",
+    "исправ",
+    "заладила",
+    "скрипт",
+    "повтор",
+    "помнишь",
+    "думаешь",
+    "озвучк",
+    "личност",
+)
+
+# Контекстные жалобы/вопросы о себе — только chat, никогда capabilities.
+CONTEXTUAL_SELF_MARKERS: tuple[str, ...] = (
+    "почему не можешь",
+    "почему не умеешь",
+    "что тебе мешает",
+    "что мешает",
+    "исправь",
+    "исправить",
+    "ты помнишь",
+    "помнишь о чем",
+    "помнишь о чём",
+    "о чем мы",
+    "о чём мы",
+    "наш разговор",
+    "наша беседа",
+    "заладила",
+    "скриптами",
+    "повторяешь",
+    "повторяешься",
+)
+
+
+def is_contextual_self_question(command: str) -> bool:
+    """Жалоба/вопрос о поведении в контексте разговора, а не список умений."""
+    text = _norm(command)
+    if not text or is_capabilities_list_question(text):
+        return False
+    return any(marker in text for marker in CONTEXTUAL_SELF_MARKERS) or is_meta_question(text)
+
+
+def is_capabilities_list_question(command: str) -> bool:
+    """Точный вопрос-список («что ты умеешь») — единственный вход capabilities."""
+    text = _norm(command).strip("?!.,;: ")
+    if not text:
+        return False
+    if any(block in text for block in _CAPABILITIES_BLOCKERS):
+        return False
+    return any(trigger in text for trigger in CAPABILITIES_LIST_TRIGGERS)
 
 
 def _norm(text: str) -> str:

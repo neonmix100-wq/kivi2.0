@@ -292,6 +292,9 @@ class WakeLoop:
         self._last_fast_timing: dict[str, int] = {}
         # Композиция ответа и защита от повторов на поправку.
         self._prev_answer_norm = ""
+        # Сколько раз в текущей сессии прозвучал одинаковый ответ.
+        self._answer_counts: dict[str, int] = {}
+        self._answer_session_id: str | None = None
         self._turn_cost_rub = 0.0
         self._planner_cost_rub = 0.0
         # Разбивка затрат turn (₽): planner/compose/chat/tts/vision/search.
@@ -820,9 +823,12 @@ class WakeLoop:
         with self._turn_lock:
             self.state = "THINKING"
             session = self._get_session()
+            self._reset_repeat_state(session)
+            repeat_previous = self._repeat_previous_answer()
             try:
                 # Тривиальные реплики («привет», «спасибо») — без planner и LLM.
-                fast = fastpath.fast_route(text)
+                # Если такой ответ уже повторялся 2+ раза, fast отключаем.
+                fast = fastpath.fast_route(text) if not repeat_previous else None
                 fast_kind = str((fast or {}).get("fast") or "")
                 if fast_kind:
                     fast_reply = self._fast_reply(
@@ -830,6 +836,7 @@ class WakeLoop:
                     )
                     if fast_reply is not None:
                         response = fast_reply
+                        self._record_answer_count(response)
                         timing.update(self._last_fast_timing or {})
                         self.state = "IDLE"
                         self._log_turn(src, route, started, response, timing, fast_kind)
@@ -851,7 +858,23 @@ class WakeLoop:
                 if route == "skill" and (plan is None or plan.get("skill") is None):
                     route = "chat"
                 facts_ready = False
-                if plan is not None and plan.get("skill") is not None:
+                forced_repeat = False
+                if repeat_previous:
+                    # Третий одинаковый ответ подряд: принудительный chat с
+                    # инструкцией не повторять предыдущий текст.
+                    wake_log.warning(
+                        "guard: ответ повторялся 2+ раза — принудительный chat"
+                    )
+                    route = "chat"
+                    response = self._answer_chat_collect(
+                        text,
+                        plan,
+                        started,
+                        speak=bool(speak),
+                        avoid_repeat=repeat_previous,
+                    )
+                    forced_repeat = True
+                elif plan is not None and plan.get("skill") is not None:
                     route = "skill"
                     skill_name = str(getattr(plan["skill"], "name", ""))
                     response = self._run_skill_collect(
@@ -888,6 +911,27 @@ class WakeLoop:
                     response = self._answer_chat_collect(
                         text, plan, started, speak=bool(speak)
                     )
+                # Если ответ совпал с уже повторявшимся текстом, а озвучки ещё
+                # не было (текстовый канал) — переспрашиваем chat с guard.
+                if (
+                    not forced_repeat
+                    and not speak
+                    and response
+                    and self._answer_counts.get(_answer_key(response), 0) >= 2
+                ):
+                    wake_log.warning("guard: повтор ответа 2+ раза -> chat без повтора")
+                    route = "chat"
+                    facts_ready = False
+                    retry = self._answer_chat_collect(
+                        text,
+                        plan,
+                        started,
+                        speak=False,
+                        avoid_repeat=response,
+                    )
+                    if retry:
+                        response = retry
+                    forced_repeat = True
                 # Guard: на поправку нельзя ответить тем же текстом, что и раньше.
                 if (
                     _is_correction(text)
@@ -943,7 +987,7 @@ class WakeLoop:
                 self.vad.reset()
             self.state = "IDLE"
             if response:
-                self._prev_answer_norm = _answer_key(response)
+                self._record_answer_count(response)
             self._log_turn(
                 src,
                 route,
@@ -1271,11 +1315,19 @@ class WakeLoop:
         started: float,
         *,
         speak: bool,
+        avoid_repeat: str | None = None,
     ) -> str:
         """Разговорный путь без записи в session; озвучка по флагу speak."""
         session = self._get_session()
         memory = self._memory_block(command)
         system_text = self._system_prompt(memory)
+        if avoid_repeat:
+            system_text += (
+                "\n\nВАЖНО: не повторяй предыдущий ответ дословно и не отвечай "
+                "статичным манифестом/скриптом. Признай, если повторялась, и "
+                "ответь по существу с опорой на историю диалога. Предыдущий "
+                f"ответ: {avoid_repeat}"
+            )
         messages = (
             [{"role": "system", "content": system_text}]
             + session.history()
@@ -1666,6 +1718,28 @@ class WakeLoop:
         if self.session is None:
             self.session = Session()
         return self.session
+
+    def _reset_repeat_state(self, session: Session) -> None:
+        """Счётчики повторов живут только внутри одной сессии."""
+        sid = str(getattr(session, "session_id", "") or "")
+        if sid and sid != self._answer_session_id:
+            self._answer_session_id = sid
+            self._answer_counts.clear()
+            self._prev_answer_norm = ""
+
+    def _repeat_previous_answer(self) -> str:
+        """Нормализованный ответ, который уже прозвучал 2+ раза в сессии."""
+        key = self._prev_answer_norm
+        if key and self._answer_counts.get(key, 0) >= 2:
+            return key
+        return ""
+
+    def _record_answer_count(self, response: str) -> None:
+        key = _answer_key(response)
+        if not key:
+            return
+        self._answer_counts[key] = self._answer_counts.get(key, 0) + 1
+        self._prev_answer_norm = key
 
     # --- долгая память ---
 

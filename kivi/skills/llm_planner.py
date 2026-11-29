@@ -33,6 +33,8 @@ from kivi.skills.registry import SkillManifest, SkillRegistry, get_registry
 
 __all__ = [
     "DEFAULT_CATALOG_TOKENS",
+    "PLANNER_COMMAND_CHARS",
+    "PLANNER_MAX_TOKENS",
     "ROUTES",
     "SYSTEM_PROMPT",
     "build_catalog",
@@ -42,6 +44,8 @@ __all__ = [
 ]
 
 DEFAULT_CATALOG_TOKENS = 600
+PLANNER_MAX_TOKENS = 512
+PLANNER_COMMAND_CHARS = 600
 MAX_CATALOG_SKILLS = 30
 CHARS_PER_TOKEN = 3  # грубая оценка для русского текста (как в Session)
 ROUTES = ("skill", "search", "chat", "action_gap")
@@ -51,9 +55,14 @@ SYSTEM_PROMPT = """Ты — планировщик умений Киви. По �
 {"skill_name": "имя" | null, "args": {}, "route": "skill|search|chat|action_gap",
  "confidence": 0.0, "missing": [{"capability": "...", "why": "..."}]}
 Правила:
-- skill — каталог покрывает команду; chat — разговор/генерация;
-  search — живые данные (курс, погода, новости, цены, факты кто/что/когда/сколько);
-  action_gap — действие без инструмента (устройство, письмо, файл, покупка).
+- skill — каталог покрывает команду; chat — разговор, контекст, мета-вопросы
+  о себе и генерация; search — живые данные (курс, погода, новости, цены, факты
+  кто/что/когда/сколько); action_gap — только короткое императивное действие
+  над миром без инструмента (устройство, письмо, файл, покупка).
+- capabilities — ТОЛЬКО точный список-вопрос («что ты умеешь», «твои возможности»,
+  «список умений»). «Почему не можешь», «что мешает», «исправь», «ты помнишь
+  о чём мы» — это chat с опорой на историю, НЕ capabilities и НЕ действие.
+- Если сомневаешься — chat. Не выдумывай action_gap для описаний и жалоб.
 - «запомни/в расписание/поставь задачу/запиши» -> remember, args {kind:
   schedule|task|preference|fact, what, when?}. Для schedule давай days
   (ПН-ПТ/ВС-ПТ/будни/СБ,ВС/ДД.ММ), start и end (HH:MM), what. «с X по Y» ->
@@ -62,8 +71,8 @@ SYSTEM_PROMPT = """Ты — планировщик умений Киви. По �
 - «напомни в/разбуди в» -> reminders {time, what}; без времени -> remember {kind: task, what}.
 - «во сколько/когда/что завтра/что у меня сегодня» про планы -> recall;
   «мои задачи/список дел» -> tasks_list.
-- «что ты умеешь/возможности» и вопросы про доступ/разрешения/«почему не можешь»
-  -> capabilities.
+- «что ты умеешь/твои возможности/список умений» -> capabilities.
+- «почему не можешь/что мешает/исправь/ты помнишь» -> chat, без capabilities.
 - курс валюты/погода -> facts + СУЩНОСТИ + confidence:
   {"kind":"crypto","coin":"bitcoin|ethereum|solana|dogecoin|toncoin|ripple|litecoin"};
   {"kind":"currency","base":"USD|EUR|RUB|CNY|...","quote":"RUB|..."};
@@ -215,12 +224,13 @@ def _derive_route(
     if skill_name is not None:
         return "skill"
     route = str(route_raw).strip().lower() if isinstance(route_raw, str) else ""
-    if route in ("chat", "search", "action_gap"):
+    if route == "action_gap":
+        # Только явный action_gap; без missing Planner всё равно сделает chat.
+        return "action_gap"
+    if route in ("chat", "search"):
         return route
-    if route == "skill":
-        # route=skill без валидного имени бессмыслен: действие или разговор.
-        return "action_gap" if missing else "chat"
-    return "action_gap" if missing else "chat"
+    # route=skill без валидного имени и любые неизвестные значения — разговор.
+    return "chat"
 
 
 def _validate(
@@ -274,6 +284,9 @@ def _validate(
     if route in ("chat", "search"):
         # Разговор и поиск закрываются другими путями — пробел не нужен.
         missing = []
+    if route == "action_gap" and not missing:
+        # action_gap без missing — не пробел, а обычный разговор.
+        route = "chat"
 
     confidence_raw = payload.get("confidence")
     try:
@@ -324,7 +337,7 @@ def _history_lines(history: list[dict] | None, limit: int = 4) -> str:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "").strip() or "?"
-        content = " ".join(str(item.get("content") or "").split())
+        content = " ".join(str(item.get("content") or item.get("text") or "").split())
         if content:
             lines.append(f"{role}: {content}")
     return "\n".join(lines) or "(пусто)"
@@ -340,13 +353,14 @@ def plan_with_llm(
 ) -> tuple[str | None, dict[str, Any], list[dict[str, str]]]:
     """Спросить LLM, какое умение подходит. Возвращает (skill_name, args, missing).
 
-    history пока не уходит в промпт (схема: [system(промпт+каталог), user(команда)]),
-    но принимается — пригодится для уточняющих вопросов на следующем шаге.
+    В планировщик уходит только первые ~600 символов команды и последняя пара
+    реплик; полный текст остаётся для chat. Ответ — компактный JSON на 512 токенов.
     """
     text = str(command or "").strip()
     if not text:
         _remember(ok=False, reason="empty_command", raw="", route=None)
         return None, {}, []
+    planner_text = text[:PLANNER_COMMAND_CHARS]
 
     active = registry if registry is not None else get_registry()
     catalog = build_catalog(active, max_tokens)
@@ -369,7 +383,7 @@ def plan_with_llm(
     )
     messages = [
         {"role": "system", "content": system},
-        {"role": "user", "content": text},
+        {"role": "user", "content": planner_text},
     ]
     logger.debug(
         "планировщик: команда {!r}, каталог {} симв., история {} реплик",
@@ -382,7 +396,7 @@ def plan_with_llm(
     try:
         active_router = router if router is not None else _default_router()
         result = complete_safe(
-            active_router, messages, task_type="intent", max_tokens=200
+            active_router, messages, task_type="intent", max_tokens=PLANNER_MAX_TOKENS
         )
     except Exception as exc:  # noqa: BLE001 - сеть/бюджет/провайдер
         elapsed = (time.perf_counter() - started) * 1000.0
@@ -409,34 +423,6 @@ def plan_with_llm(
     model = str(body.get("model") or "")
 
     parsed, reason = _validate(_extract_json(raw), active)
-    if parsed is None:
-        stripped = raw.strip()
-        truncated = (not stripped) or (
-            stripped.startswith("{") and not stripped.endswith("}")
-        )
-        if truncated:
-            # Модель ушла в рассуждения и JSON обрезался по max_tokens=200.
-            # Один повтор с двойным лимитом (400): дешевле, чем безлимит.
-            logger.warning(
-                "планировщик: ответ обрезан по max_tokens=200 — повтор с max_tokens=400"
-            )
-            try:
-                retry = complete_safe(
-                    active_router, messages, task_type="intent", max_tokens=400
-                )
-            except Exception as exc:  # noqa: BLE001 - сеть/бюджет
-                logger.warning(
-                    "планировщик: повтор не удался: {}: {}",
-                    type(exc).__name__,
-                    exc,
-                )
-            else:
-                retry_body = retry or {}
-                raw = str(retry_body.get("text") or "")
-                cost += float(retry_body.get("cost_rub") or 0.0)
-                model = str(retry_body.get("model") or model)
-                elapsed = (time.perf_counter() - started) * 1000.0
-                parsed, reason = _validate(_extract_json(raw), active)
     if parsed is None:
         attempted = None
         payload = _extract_json(raw)

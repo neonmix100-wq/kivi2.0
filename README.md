@@ -200,7 +200,7 @@ fallback_local_and_warn`.
 | `kivi/skills/registry.py` | Сканирование `skill.yaml`, enabled-флаги, статистика |
 | `kivi/skills/loader.py` | Загрузка и вызов handler с таймаутом |
 | `kivi/skills/broker.py` | Единственный API скилла: сеть/файлы/tools по permissions |
-| `kivi/skills/planner.py` | LLM-планировщик + difflib fallback, route |
+| `kivi/skills/planner.py` | Планировщик: LLM JSON + difflib-подсказка, route chat/skill/search/action_gap |
 | `kivi/skills/llm_planner.py` | JSON-ответ планировщика и каталог умений |
 | `kivi/skills/gap_closer.py` | Попытка закрыть пробел в умениях |
 | `kivi/skills/gaps.py` | Таблица `capability_gaps` в `data/kivi.db` |
@@ -233,7 +233,7 @@ fallback_local_and_warn`.
 | `tasks_list` | data | fs: `D:\Kivi\memory`; tools `fs_read`, `reminders_read`; safe | Список открытых задач |
 | `listen_control` | system | tool `listen`; safe | Пауза/возобновление VAD |
 | `memory_manage` | data | fs: `D:\Kivi\memory`; tools `fs_read`, `fs_write`, `reminders_write`, `confirm`; risk: confirm | Очистка и закрытие записей только после подтверждения |
-| `capabilities` | system | tool `skills_read`; safe | Список умений и ответы о доступе по манифесту |
+| `capabilities` | system | tool `skills_read`; safe | Только точный список умений; контекстные вопросы — chat |
 | `facts` | data | net: `open.er-api.com`, `api.coingecko.com`, `api.open-meteo.com`, `geocoding-api.open-meteo.com`; tool `http_get`; safe | Курс валют, курс крипты и погода — структурированные данные без ключей |
 | `screen_look` | vision | tools `screenshot`, `vision`; safe | Скриншот экрана и короткое описание |
 
@@ -422,7 +422,10 @@ timeout 300 с.
   `smoke_hotswap2`, `smoke_device_stress`.
 - [x] **Скиллы:** `time_date`, `file_search`, `files`, `assistant_volume`, `recall`,
   `remember`, `reminders`, `tasks_list`, `listen_control`, `memory_manage`,
-  `capabilities`.
+  `capabilities` (только точный список умений).
+- [x] **Контекстный chat:** длинные/мета-реплики не уходят в `action_gap`/манифест;
+  `почему не можешь`, жалобы на скрипты и повтор — chat по истории; повтор одного
+  ответа 2+ раза за сессию принудительно переспрашивается без повтора.
 - [x] **Память и рутина:** markdown-vault, SQLite-сессии, рефлексия, targeted recall,
   напоминания с датой, confirm перед очисткой.
 - [x] **Поиск:** DDGS api/html/lite, reformulate, summary, кэш 600 с и отдельный
@@ -452,7 +455,8 @@ timeout 300 с.
 - Один экземпляр: сокет `127.0.0.1:47613` + чистое завершение + идемпотентный лог;
   `scripts/kivi_stop.ps1`, `kivi_status.ps1`.
 - Маршрут ответа: planner `route=skill|search|chat|action_gap`; ровно **один**
-  ответ на команду; «не умею» только для `action_gap`.
+  ответ на команду; «не умею» только для `action_gap`, и только для короткого
+  императивного действия над миром. Parse-error/пустой/невалидный JSON → chat.
 - Вводные фразы: библиотека законченных предложений (think/search/code), кэш
   `data/tts_cache/fillers`, кэп 12, прогрев строго фоновый, `pick` не блокирует.
 - Fast-path: «привет / спасибо / как дела» отвечаются из кэша
@@ -468,10 +472,10 @@ timeout 300 с.
   режется до последней границы предложения (`. ! ? …`) с «…»; повтор с
   `max_tokens*2` делается только если после обрезки пусто. `verify` падает лишь
   на пустом/мусорном/не-русском ответе (chat/summarize).
-- Лимиты OUT-токенов: planner 200 (повтор после обрезки — `max_tokens*2`),
-  chat 600, compose 120, summarize 200. Компактный промпт планировщика:
-  каталог `name + 3 triggers`, манифест ~120 токенов, история — последняя пара
-  реплик, IN < 800 токенов.
+- Лимиты OUT-токенов: planner 512 (компактный JSON без прозы), chat 600,
+  compose 120, summarize 200. Компактный промпт планировщика: каталог
+  `name + 3 triggers`, манифест ~120 токенов, история — последняя пара реплик,
+  команда обрезана до 600 символов (полный текст остаётся для chat).
 - Кэш TTS для ответов скиллов: `data/tts_cache/skills/<sha256(text)>.mp3` без
   ограничения длины (детерминированные ответы), стриминговый чат не кэшируется.
 - Стоимость: turn-лог пишет `cost=…₽` и `cost_breakdown={planner, compose, chat,
@@ -505,13 +509,15 @@ timeout 300 с.
   но не маппится — `FALLBACK_MARKER` и маршрут `search`, дефолтная пара не
   подставляется. Жадных keyword-правил в планировщике нет: курс/погоду решает
   LLM (`confidence`, `history[-4:]`, правило про поправки `я просил … а не …`).
-- Guard повтора: если на поправку («я просил/а не/не то/опять/снова») ответ
-  совпал с предыдущим, маршрут принудительно `search` со сводкой на тире
-  `strong` (`kivi/wake/loop.py`).
+- Guard повтора: если один и тот же ответ прозвучал 2+ раза за сессию, следующий
+  turn принудительно идёт в chat с инструкцией «не повторяй предыдущий ответ»
+  (`kivi/wake/loop.py`). Для поправок («я просил/а не/не то/опять/снова») при
+  совпадении с прошлым ответом остаётся search со сводкой `strong`.
 - Манифест себя: `kivi/brain/selfmodel.py` собирается из реестра и `config.yaml`
-  и вставляется в system-промпт чата и суммаризатора ВСЕГДА; мета-вопросы
-  («что тебе нужно», «есть ли доступ», «почему не можешь») уходят в
-  `capabilities` без LLM и отвечают по манифесту.
+  и вставляется в system-промпт чата и суммаризатора ВСЕГДА. Точный список-вопрос
+  («что ты умеешь», «твои возможности», «список умений») → `capabilities` без LLM;
+  «почему не можешь», «что мешает», «исправь», «ты помнишь» → chat по истории,
+  не статичный манифест и не `action_gap`.
 - Диалог: окно = тишина `silence_s=8` после её ответа; конец по фразам
   «конец диалога/заверши диалог/отбой»; «спасибо» **не** закрывает; пока говорит
   сама — входящие фразы отбрасываются.

@@ -1,4 +1,4 @@
-"""Скилл capabilities: честный список умений и ответы о себе по манифесту."""
+"""Скилл capabilities: точный список умений; контекстные вопросы — chat."""
 from __future__ import annotations
 
 from typing import Any
@@ -56,14 +56,17 @@ def _fallback_skills() -> list[dict[str, str]]:
 def handle(ctx, **args: Any) -> str:
     command = " ".join(str(args.get("command") or args.get("question") or "").split())
     if command:
-        # Мета-вопрос («что тебе нужно», «есть ли доступ») — отвечаем по манифесту,
-        # а не списком умений: пользователю нужен факт о доступе.
         try:
-            from kivi.brain.selfmodel import is_meta_question, meta_answer
+            from kivi.brain.selfmodel import is_capabilities_list_question
 
-            if is_meta_question(command):
-                return meta_answer()
-        except Exception:  # noqa: BLE001 - манифест не должен ломать скилл
+            # capabilities — только точный список умений. Контекстные вопросы
+            # о себе («почему не можешь», «что мешает») идут в chat.
+            if not is_capabilities_list_question(command):
+                return (
+                    "Не буду отвечать списком: расскажи, что именно не получается "
+                    "или что хочешь изменить, и я разберусь по контексту."
+                )
+        except Exception:  # noqa: BLE001 - защита не должна ломать скилл
             pass
     getter = getattr(ctx, "skills_list", None)
     try:

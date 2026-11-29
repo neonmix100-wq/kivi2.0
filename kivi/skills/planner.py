@@ -1,8 +1,8 @@
 """Планировщик умений: команда -> скилл, аргументы и пробелы.
 
 Стратегии (config.yaml -> planner.strategy):
-  * llm_with_fallback — сначала LLM-планировщик, при сбое -> старый difflib;
-  * llm_only          — только LLM, без difflib;
+  * llm_with_fallback — сначала LLM-планировщик, при сбое -> difflib-подсказка/chat;
+  * llm_only          — только LLM + difflib-подсказка при сбое, без action_gap;
   * fuzzy_only        — только difflib (офлайн, тесты).
 
 Если умения нет, план получает route:
@@ -26,7 +26,11 @@ from typing import Any
 
 from loguru import logger
 
-from kivi.brain.selfmodel import is_meta_question
+from kivi.brain.selfmodel import (
+    is_capabilities_list_question,
+    is_contextual_self_question,
+    is_meta_question,
+)
 from kivi.skills.gaps import GapLog, get_gap_log
 from kivi.skills.llm_planner import (
     DEFAULT_CATALOG_TOKENS,
@@ -46,6 +50,33 @@ __all__ = [
 # Порог для planner: нечёткие совпадения слабее 0.75 не берём,
 # чтобы «покажи фильм» не улетало в file_search.
 DEFAULT_MIN_SCORE = 0.75
+
+# action_gap допустим только для короткого императивного действия над миром.
+_ACTION_VERBS = (
+    "включи", "выключи", "открой", "закрой", "отправь", "позвони", "купи",
+    "закажи", "поставь", "удали", "создай", "переключи", "запусти", "останови",
+    "напиши", "переведи", "установи", "настрой", "добавь", "измени", "сделай",
+    "покажи", "запиши", "сохрани", "переименуй", "перемести", "скопируй",
+)
+_ACTION_BLOCKERS = (
+    "почему", "зачем", "что ты", "что тебе", "как ты", "расскажи", "объясни",
+    "нравится", "думаешь", "помнишь", "заладила", "скрипт", "повтор", "озвучк",
+    "личност", "мешает", "исправ", "ошибк",
+)
+
+
+def _is_imperative_action(command: str) -> bool:
+    """Императивное действие над миром; длинные/мета/описательные — нет."""
+    text = " ".join(str(command or "").replace("ё", "е").lower().split())
+    if not text or len(text) > 200 or len(text.split()) > 30:
+        return False
+    if is_meta_question(text) or is_capabilities_list_question(text):
+        return False
+    if any(marker in text for marker in _ACTION_BLOCKERS):
+        return False
+    words = text.split()
+    return any(word.strip(".,!?:;") in _ACTION_VERBS for word in words[:4])
+
 
 STRATEGIES = ("llm_with_fallback", "llm_only", "fuzzy_only")
 DEFAULT_STRATEGY = "llm_with_fallback"
@@ -141,10 +172,10 @@ class Planner:
         Курс/погода fast-правил НЕ имеют: сущности извлекает LLM-планировщик,
         иначе жадные триггеры отвечают не про ту валюту/монету.
         """
-        if is_meta_question(command):
+        if is_capabilities_list_question(command):
             manifest = self.registry.get("capabilities")
             if manifest is not None and manifest.enabled:
-                logger.info("планировщик: мета-вопрос -> capabilities (без LLM)")
+                logger.info("планировщик: список умений -> capabilities (без LLM)")
                 return {
                     "skill": manifest,
                     "args": {"command": command},
@@ -258,9 +289,23 @@ class Planner:
                 max_tokens=self.catalog_max_tokens,
             )
             meta = last_call()
+            if is_contextual_self_question(text):
+                # Контекстные вопросы о себе/доступе — всегда chat по истории.
+                return self._missing_plan(
+                    text,
+                    [],
+                    None,
+                    source="llm" if meta.get("ok") else "none",
+                    route="chat",
+                )
             if skill_name is not None:
                 manifest = self.registry.get(skill_name)
                 if manifest is not None and manifest.enabled:
+                    if manifest.name == "capabilities" and not is_capabilities_list_question(text):
+                        # Контекстная жалоба/вопрос о себе — chat, не список.
+                        return self._missing_plan(
+                            text, [], skill_name, source="llm", route="chat"
+                        )
                     plan_args = dict(args or {})
                     if manifest.name in ("recall", "capabilities"):
                         plan_args.setdefault("command", text)
@@ -279,33 +324,36 @@ class Planner:
 
             attempted = meta.get("skill_attempted")
             if meta.get("ok"):
-                route = str(meta.get("route") or "")
+                route = str(meta.get("route") or "").strip().lower()
                 if route not in ("search", "action_gap", "chat"):
-                    route = "action_gap" if llm_missing else "chat"
+                    route = "chat"
                 if route == "action_gap":
-                    missing = list(llm_missing) or [
-                        {"capability": text, "why": "нет умения для действия"}
-                    ]
+                    if not llm_missing or not _is_imperative_action(text):
+                        route = "chat"
+                        missing = []
+                    else:
+                        missing = list(llm_missing)
                 else:
                     # chat и search закрываются без записи пробела.
                     missing = []
                 return self._missing_plan(
                     text, missing, attempted, source="llm", route=route
                 )
-            if self.strategy == "llm_only" or not self.fallback_on_parse_error:
-                reason = str(meta.get("reason") or "llm_error")
-                missing = list(llm_missing) or [
-                    {"capability": text, "why": f"планировщик не ответил: {reason}"}
-                ]
-                return self._missing_plan(
-                    text, missing, attempted, source="none", route="action_gap"
-                )
+            # parse_error/пустой ответ/невалидный JSON: НИКОГДА не action_gap.
             logger.info(
-                "планировщик: LLM не дала валидный план ({}) — пробую difflib",
+                "планировщик: LLM не дала валидный план ({}) — difflib только "
+                "как подсказка скилла, иначе chat",
                 meta.get("reason"),
             )
 
         found = self.match(text)
+        if found is not None:
+            manifest, args = found
+            # Контекстные вопросы о себе не должны уходить в capabilities.
+            if manifest.name == "capabilities" and not is_capabilities_list_question(text):
+                found = None
+            elif is_contextual_self_question(text):
+                found = None
         if found is not None:
             manifest, args = found
             plan_args = dict(args or {})
@@ -320,10 +368,9 @@ class Planner:
                 "gap_id": None,
             }
 
-        if not missing:
-            missing = [{"capability": text, "why": "нет подходящего скилла"}]
+        # Нет уверенного скилла — это разговор, а не пробел в умениях.
         return self._missing_plan(
-            text, missing, attempted, source="none", route="action_gap"
+            text, [], attempted, source="none", route="chat"
         )
 
     def _missing_plan(

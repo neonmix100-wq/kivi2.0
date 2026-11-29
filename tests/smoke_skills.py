@@ -173,9 +173,9 @@ def main() -> int:
     )
     plan = planner.plan("расскажи анекдот про кота")
     ok &= check(
-        "неизвестная команда -> skill=None + missing",
-        plan["skill"] is None and bool(plan["missing"]),
-        str(plan["missing"]),
+        "неизвестная команда -> chat (не gap)",
+        plan["skill"] is None and plan.get("route") == "chat" and not plan["missing"],
+        str(plan),
     )
 
     print("\n--- 3) time_date ---")
