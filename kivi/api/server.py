@@ -402,8 +402,9 @@ class ApiServer:
         }
 
     def devices_payload(self) -> dict[str, Any]:
-        """Список устройств и текущий выбор для UI/внешних клиентов."""
+        """Фильтрованный WASAPI-список, текущий выбор и live-дефолт Windows."""
         from kivi.audio.devices import get_device_manager
+        from kivi.audio.windows_default import windows_default_name
 
         manager = get_device_manager()
         devices = manager.enumerate()
@@ -411,11 +412,16 @@ class ApiServer:
             "input": manager.current("input"),
             "output": manager.current("output"),
         }
+        defaults = {
+            "input": windows_default_name("capture") or "",
+            "output": windows_default_name("render") or "",
+        }
         return {
             "ok": True,
             "inputs": devices["inputs"],
             "outputs": devices["outputs"],
             "current": current,
+            "defaults": defaults,
         }
 
     def set_audio_device(self, kind: str, mode: str, device_name: str = "") -> dict[str, Any]:

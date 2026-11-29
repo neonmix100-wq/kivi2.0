@@ -170,7 +170,8 @@ fallback_local_and_warn`.
 | `kivi/prefs.py` | `data/prefs.json`: громкость TTS |
 | `kivi/log.py` | loguru: DEBUG в `data/logs/kivi.log`, INFO в консоль |
 | `kivi/runtime.py` | TCP-lock `127.0.0.1:47613`, signals, cleanup |
-| `kivi/audio/devices.py` | DeviceManager: системный дефолт, ручной пин, watcher hotplug |
+| `kivi/audio/devices.py` | DeviceManager: WASAPI-список, live-дефолт, ручной пин, watcher hotplug |
+| `kivi/audio/windows_default.py` | Live-дефолт Windows через COM IMMDeviceEnumerator (ctypes) |
 | `kivi/audio/capture.py` | WASAPI native sr, кольцевой буфер, ресемплинг soxr |
 | `kivi/audio/vad.py` | Silero VAD на CPU, границы речи |
 | `kivi/audio/recorder.py` | Сбор utterance и pre-roll |
@@ -265,7 +266,7 @@ fallback_local_and_warn`.
 
 | Блок | Ключевые поля и дефолты | Зачем |
 |---|---|---|
-| `audio` | `hostapi: Windows WASAPI`; устройства — системный дефолт Windows (DeviceManager), имена `input_device_name`/`output_device_name` только fallback; capture — native sr устройства (обычно 48000/44100); target 16000; playback 48000; `soxr`; mono; block 32 мс; `aec: false` | Звук, устройства и ресемплинг |
+| `audio` | `hostapi: Windows WASAPI`; список — только WASAPI-устройства (без MME/DS/WDM-KS, пустых имён и дублей); дефолт — live-выбор Windows (COM `IMMDeviceEnumerator`), имена `input_device_name`/`output_device_name` только fallback; capture — native sr; target 16000; playback 48000; `soxr`; mono; block 32 мс; `aec: false` | Звук, устройства и ресемплинг |
 | `audio.echo` | `enabled: true`, `corr_threshold: 0.6`, `tail_ms: 600`, `max_delay_ms: 400` | Эхо-гейт |
 | `stt` | `primary: local`, `fallback: polza`, `model: large-v3-turbo`, `compute_type: int8_float16`, `language: ru`, `beam_size: 1` | Распознавание |
 | `brain` | orchestrator/tiers cheap/coder/vision/strong, routing (`chat`/`intent`/`compose`/`summarize`/`memory` → **cheap**; `code` → opencode_cli; `vision` → vision), escalation cheap→coder→strong (3→2), `budget.monthly_rub: 3000`, `warn_at: 0.8`, `per_turn_warn_rub: 0.5`, `timezone: Asia/Novosibirsk` | LLM-маршруты и деньги |
@@ -404,9 +405,11 @@ timeout 300 с.
   фразы завершения; пауза/возобновление прослушки (`loop.paused`).
 - [x] **Эхо-гейт:** корреляция с playback reference; динамический выбор выхода
   по имени/default; один playback lock и уникальные temp-файлы.
-- [x] **Устройства звука:** `kivi/audio/devices.py` — системный дефолт Windows
-  при старте, ручной пин в Настройках, watcher hotplug (2 с), события
-  `audio_device_changed`/`devices_changed`; вход переоткрывается без перезапуска.
+- [x] **Устройства звука:** `kivi/audio/devices.py` + `windows_default.py` —
+  список только WASAPI (как в «Параметрах Windows»), live-дефолт через COM
+  `IMMDeviceEnumerator` (ctypes), ручной пин в Настройках, watcher hotplug (2 с),
+  события `audio_device_changed`/`devices_changed`; вход переоткрывается без
+  перезапуска, смена дефолта в Windows сбрасывает пин.
 - [x] **Скиллы:** `time_date`, `file_search`, `files`, `assistant_volume`, `recall`,
   `remember`, `reminders`, `tasks_list`, `listen_control`, `memory_manage`,
   `capabilities`.

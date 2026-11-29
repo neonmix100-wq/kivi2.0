@@ -1,10 +1,11 @@
-"""Единый менеджер аудио-устройств: системный дефолт, ручной пин, hotplug.
+"""Единый менеджер аудио-устройств: WASAPI-список, live-дефолт, ручной пин.
 
-При старте берём системные дефолты Windows (sounddevice.default.device);
-имена из config.yaml — только fallback, если enumerate недоступен.
+Список — только host API с «WASAPI» в имени, без пустых имён и дублей.
+Дефолт — живой выбор Windows (IMMDeviceEnumerator через ctypes COM),
+sounddevice.default — только аварийный fallback.
 
 data/prefs.json: audio_input/audio_output {mode: system|manual, device_name}.
-Watcher (daemon, 2 с): смена системного дефолта -> mode=system (reason=system);
+Watcher (daemon, 2 с): смена дефолта в Windows -> mode=system (reason=system);
 исчез ручной пин -> fallback system (reason=unplug).
 """
 
@@ -15,6 +16,7 @@ from typing import Any, Callable
 
 import sounddevice as sd
 
+from kivi.audio.windows_default import windows_default_name
 from kivi.log import logger
 from kivi.prefs import get_audio_pref, set_audio_pref
 
@@ -42,78 +44,88 @@ class DeviceManager:
         self._devices_subs: list[Callable[[dict[str, Any]], None]] = []
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._last_defaults: tuple[int | None, int | None] = (None, None)
+        self._last_default_names: tuple[str | None, str | None] = (None, None)
         self._last_list_key: tuple | None = None
 
     # --- перечисление ---
 
     @staticmethod
-    def _device_entry(index: int, info: dict[str, Any]) -> dict[str, Any]:
+    def _flow(kind: str) -> str:
+        return "capture" if str(kind).lower() == "input" else "render"
+
+    @staticmethod
+    def _device_entry(index: int, info: dict[str, Any], name: str) -> dict[str, Any]:
         try:
             sr = int(round(float(info.get("default_samplerate") or 0)))
         except (TypeError, ValueError):
             sr = 0
-        return {
-            "id": int(index),
-            "name": str(info.get("name") or f"device {index}"),
-            "sr": sr,
-            "is_default": False,
+        return {"id": int(index), "name": name, "sr": sr, "is_default": False}
+
+    def _wasapi_indices(self) -> set[int]:
+        """Индексы host API, в имени которых есть WASAPI (MME/DS/WDM-KS — нет)."""
+        try:
+            hostapis = list(sd.query_hostapis())
+        except Exception as exc:  # noqa: BLE001 - нет PortAudio
+            raise RuntimeError(f"аудио: query_hostapis недоступен: {exc}") from exc
+        indices = {
+            index
+            for index, api in enumerate(hostapis)
+            if "wasapi" in str(api.get("name") or "").lower()
         }
+        if not indices:
+            raise RuntimeError("аудио: host API WASAPI не найден")
+        return indices
 
-    def defaults(self) -> tuple[int | None, int | None]:
-        """Системные дефолты Windows: (input_id, output_id)."""
+    def _build_list(self, channel_key: str, flow: str) -> list[dict[str, Any]]:
+        """Фильтр WASAPI + канал + непустое имя + дедупликация + сортировка."""
         try:
-            pair = sd.default.device
-        except Exception as exc:  # noqa: BLE001 - PortAudio мог не инициализироваться
-            logger.debug("аудио: sd.default недоступен: {}", exc)
-            return None, None
-        if pair is None:
-            return None, None
-        try:
-            raw_in = pair[0]
-            raw_out = pair[1]
-        except (TypeError, IndexError):  # noqa: PERF203 - пара может быть пустой
-            return None, None
-
-        def valid(value: object) -> int | None:
-            try:
-                number = int(value)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
-                return None
-            return number if number >= 0 else None
-
-        return valid(raw_in), valid(raw_out)
-
-    def enumerate(self) -> dict[str, list[dict[str, Any]]]:
-        """Список устройств: [{id,name,sr,is_default}] для input/output."""
-        try:
-            raw = sd.query_devices()
+            raw = list(sd.query_devices())
         except Exception as exc:  # noqa: BLE001 - нет PortAudio/устройств
             raise RuntimeError(f"аудио: enumerate недоступен: {exc}") from exc
-        in_default, out_default = self.defaults()
-        inputs: list[dict[str, Any]] = []
-        outputs: list[dict[str, Any]] = []
-        for index, info in enumerate(list(raw)):
+        wasapi = self._wasapi_indices()
+        default_name = windows_default_name(flow)
+        default_norm = self._norm(default_name)
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for index, info in enumerate(raw):
             if not isinstance(info, dict):
                 continue
-            entry = self._device_entry(index, info)
+            if int(info.get("hostapi", -1)) not in wasapi:
+                continue
+            name = " ".join(str(info.get("name") or "").split())
+            if not name:
+                continue
             try:
-                max_in = int(info.get("max_input_channels") or 0)
-                max_out = int(info.get("max_output_channels") or 0)
+                channels = int(info.get(channel_key) or 0)
             except (TypeError, ValueError):
-                max_in = max_out = 0
-            if max_in > 0:
-                item = dict(entry)
-                item["is_default"] = index == in_default
-                inputs.append(item)
-            if max_out > 0:
-                item = dict(entry)
-                item["is_default"] = index == out_default
-                outputs.append(item)
+                channels = 0
+            if channels <= 0:
+                continue
+            norm = self._norm(name)
+            if not norm or norm in seen:
+                continue  # дедупликация по имени: первый wins
+            seen.add(norm)
+            item = self._device_entry(index, info, name)
+            item["is_default"] = bool(default_norm) and norm == default_norm
+            items.append(item)
+        items.sort(key=lambda item: (0 if item["is_default"] else 1, item["name"].casefold()))
+        return items
+
+    def enumerate(self) -> dict[str, list[dict[str, Any]]]:
+        """Только WASAPI: [{id,name,sr,is_default}], default первым."""
+        inputs = self._build_list("max_input_channels", "capture")
+        outputs = self._build_list("max_output_channels", "render")
         with self._lock:
             self.inputs = inputs
             self.outputs = outputs
         return {"inputs": list(inputs), "outputs": list(outputs)}
+
+    def defaults(self) -> tuple[int | None, int | None]:
+        """ids live-дефолтов Windows (input, output) из фильтрованного списка."""
+        devices = self.enumerate()
+        in_id = next((item["id"] for item in devices["inputs"] if item["is_default"]), None)
+        out_id = next((item["id"] for item in devices["outputs"] if item["is_default"]), None)
+        return in_id, out_id
 
     def _list(self, kind: str) -> list[dict[str, Any]]:
         devices = self.enumerate()
@@ -155,10 +167,7 @@ class DeviceManager:
                 "аудио: ручной выбор {!r} не найден — беру системный дефолт",
                 pref["device_name"],
             )
-        default_id = self.defaults()[0 if side == "input" else 1]
-        chosen = next((item for item in devices if item["id"] == default_id), None)
-        if chosen is None:
-            chosen = next((item for item in devices if item["is_default"]), None)
+        chosen = next((item for item in devices if item["is_default"]), None)
         if chosen is None and devices:
             chosen = devices[0]
         if chosen is None:
@@ -271,16 +280,19 @@ class DeviceManager:
             )
             self._emit_devices()
 
-        defaults = self.defaults()
-        previous = self._last_defaults
+        defaults = (
+            windows_default_name("capture"),
+            windows_default_name("render"),
+        )
+        previous = self._last_default_names
         for position, side in enumerate(AUDIO_KINDS):
-            new_id = defaults[position]
-            old_id = previous[position]
-            if old_id is not None and new_id != old_id:
+            new_name = defaults[position]
+            old_name = previous[position]
+            if old_name is not None and new_name != old_name:
                 if get_audio_pref(side)["mode"] == "manual":
                     set_audio_pref(side, "system", "")
                 self._emit_audio(side, "system")
-        self._last_defaults = defaults
+        self._last_default_names = defaults
 
         for side in AUDIO_KINDS:
             pref = get_audio_pref(side)
@@ -303,7 +315,10 @@ class DeviceManager:
                 self._last_list_key = self._list_key(
                     devices["inputs"], devices["outputs"]
                 )
-                self._last_defaults = self.defaults()
+                self._last_default_names = (
+                    windows_default_name("capture"),
+                    windows_default_name("render"),
+                )
             thread = self._thread
             if thread is not None and thread.is_alive():
                 return self

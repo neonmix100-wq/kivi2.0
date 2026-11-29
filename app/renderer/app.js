@@ -211,9 +211,11 @@ function renderDevices(reply) {
   if (ui.devicesState) {
     const inp = current.input || {};
     const out = current.output || {};
+    const defaults = reply.defaults || {};
     ui.devicesState.textContent =
       `Микрофон: ${inp.name || '—'} (${deviceModeText(inp.mode)}), ` +
       `вывод: ${out.name || '—'} (${deviceModeText(out.mode)}). ` +
+      `По умолчанию Windows: ${defaults.input || '—'} / ${defaults.output || '—'}. ` +
       `Устройств: ${(reply.inputs || []).length} вход / ${(reply.outputs || []).length} выход.`;
   }
 }

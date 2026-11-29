@@ -248,6 +248,23 @@ class AudioCapture:
 
     # --- публичный интерфейс ---
 
+    def open(self, *, device_name: str | None = None) -> "AudioCapture":
+        """Открыть вход по имени из WASAPI-списка (current(input) или find)."""
+        current = (
+            self.manager.find("input", device_name)
+            if device_name
+            else self.manager.current("input")
+        )
+        if current is None:
+            raise CaptureError(f"аудио: вход {device_name!r} не найден в WASAPI-списке")
+        index = int(current["id"])
+        native_sr = int(current.get("sr") or self._audio.capture_samplerate)
+        if index != self.device_index or native_sr != self.samplerate:
+            self.reopen(device_index=index, reason="manual")
+        if not self._running.is_set():
+            self.start()
+        return self
+
     def start(self) -> None:
         """Открыть поток WASAPI и начать захват."""
         if self._stream is not None:

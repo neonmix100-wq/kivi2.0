@@ -75,7 +75,13 @@ class FakeSD:
         return list(self.items) if index is None else self.items[int(index)]
 
     def query_hostapis(self):
-        return [{"name": "Windows WASAPI"}]
+        return [
+            {
+                "name": "Windows WASAPI",
+                "default_input_device": 0,
+                "default_output_device": 1,
+            }
+        ]
 
     def check_output_settings(self, **_kw) -> None:  # noqa: ANN003
         return None
@@ -92,6 +98,7 @@ class FakeSD:
 def device(index: int, name: str, *, inp: bool, out: bool, sr: int) -> dict:
     return {
         "name": name,
+        "hostapi": 0,
         "max_input_channels": 1 if inp else 0,
         "max_output_channels": 1 if out else 0,
         "default_samplerate": sr,
@@ -126,6 +133,20 @@ def main() -> int:
     prefs_module.PREFS_PATH = prefs_file
     prefs_module.load_prefs(force=True)
     config_module._settings = None
+    original_default_name = devices_module.windows_default_name
+
+    def fake_default_name(flow: str) -> str | None:
+        pair = fake.default.device
+        index = pair[0] if flow == "capture" else pair[1]
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return None
+        if 0 <= idx < len(fake.items):
+            return " ".join(str(fake.items[idx].get("name") or "").split()) or None
+        return None
+
+    devices_module.windows_default_name = fake_default_name
     manager = DeviceManager(poll_s=0.05, watch=False).ensure_started()
     try:
         print("\n--- 1) enumerate/defaults/current ---")
@@ -340,6 +361,7 @@ def main() -> int:
     capture_module.sd = originals[1]
     output_module.sd = originals[2]
     prefs_module.PREFS_PATH = originals[3]
+    devices_module.windows_default_name = original_default_name
     prefs_module.load_prefs(force=True)
 
     print()
