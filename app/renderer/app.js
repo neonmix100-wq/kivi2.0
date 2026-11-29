@@ -59,6 +59,15 @@ const ui = {
   testsOutput: $('#tests-output'),
   testsRefresh: $('#btn-tests-refresh'),
   testsRunAll: $('#btn-tests-run-all'),
+  agentTasks: $('#agent-tasks'),
+  agentState: $('#agent-state'),
+  agentReview: $('#agent-review'),
+  agentKind: $('#agent-kind'),
+  agentTopic: $('#agent-topic'),
+  agentMode: $('#agent-mode'),
+  agentStart: $('#btn-agent-start'),
+  agentRefresh: $('#btn-agent-refresh'),
+  skillInstall: $('#btn-skill-install'),
 };
 
 let socket = null;
@@ -298,6 +307,15 @@ function handleMessage(message) {
         setChatState(`маршрут: ${message.route || 'chat'}`);
       }
       noteEvent(`turn: ${message.role} · ${message.source || ''}`);
+      break;
+    case 'agent_state':
+      setAgentState(`задача ${message.id || ''}: ${message.state || ''} · ${Number(message.cost_so_far || 0).toFixed(2)} ₽`);
+      loadAgentTasks();
+      break;
+    case 'agent_review':
+      showAgentReview(message);
+      setAgentState(`review ${message.id || ''} · ${Number(message.cost || 0).toFixed(2)} ₽`);
+      loadAgentTasks();
       break;
     case 'audio_device_changed': {
       const label = DEVICE_LABELS[message.kind] || 'Звук';
@@ -871,6 +889,12 @@ function renderGaps(gaps) {
           })
           .catch(() => setGapsState('не удалось: нет связи/таймаут'));
       }),
+      makeGapButton('Написать промпт', () => {
+        startAgent('fix', `Пробел: ${gap.command || gap.user_intent || ''}`, 'A');
+      }),
+      makeGapButton('Починить сама (B)', () => {
+        startAgent('fix', `Пробел: ${gap.command || gap.user_intent || ''}`, 'B');
+      }),
     );
     row.append(command, intent, attempts, closed, actions);
     ui.gapsBody.append(row);
@@ -901,7 +925,161 @@ function initGaps() {
   if (refresh) refresh.addEventListener('click', loadGaps);
 }
 
-/* --- чат --- */
+/* --- самообучение --- */
+
+function setAgentState(text) {
+  if (ui.agentState) ui.agentState.textContent = text;
+  if (ui.agentReview) ui.agentReview.hidden = !text;
+}
+
+function renderAgentTasks(tasks) {
+  if (!ui.agentTasks) return;
+  ui.agentTasks.replaceChildren();
+  const items = Array.isArray(tasks) ? tasks : [];
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.textContent = 'Задач пока нет.';
+    ui.agentTasks.append(empty);
+    return;
+  }
+  items.forEach((task) => {
+    const row = document.createElement('div');
+    row.className = 'agent-row';
+    const main = document.createElement('div');
+    main.className = 'agent-row-main';
+    const title = document.createElement('strong');
+    title.textContent = `${task.kind || 'fix'}: ${task.topic || task.id}`;
+    const meta = document.createElement('span');
+    meta.className = 'muted';
+    meta.textContent = `${task.state || '—'} · ${Number(task.cost_so_far || 0).toFixed(2)} ₽ · ${task.tier || 'cheap'}`;
+    main.append(title, meta);
+    const actions = document.createElement('div');
+    actions.className = 'agent-row-actions';
+    const action = (label, handler) => {
+      const button = document.createElement('button');
+      button.className = 'ghost-btn';
+      button.textContent = label;
+      button.addEventListener('click', handler);
+      actions.append(button);
+    };
+    action('Diff', () => loadAgentDiff(task.id));
+    if (task.prompt_path) action('Промпт', () => loadAgentPrompt(task.id));
+    if (task.state === 'awaiting_confirm' || task.state === 'review') {
+      action('Подтвердить', () => agentConfirm(task.id, true));
+      action('Отклонить', () => agentConfirm(task.id, false));
+    }
+    if (task.state === 'done') action('Откат', () => agentRollback(task.id));
+    row.append(main, actions);
+    ui.agentTasks.append(row);
+  });
+}
+
+function loadAgentTasks() {
+  request('agent_list')
+    .then((reply) => {
+      const tasks = Array.isArray(reply.tasks) ? reply.tasks : [];
+      renderAgentTasks(tasks);
+      setAgentState(`задач: ${tasks.length}`);
+    })
+    .catch((error) => setAgentState(`нет связи: ${error.message || error}`));
+}
+
+function showAgentReview(payload) {
+  if (!ui.agentReview) return;
+  ui.agentReview.replaceChildren();
+  ui.agentReview.hidden = false;
+  const head = document.createElement('div');
+  head.className = 'agent-review-head';
+  head.textContent = `Ревью ${payload.id || ''}`;
+  ui.agentReview.append(head);
+  const tests = payload.tests || {};
+  const summary = document.createElement('div');
+  summary.className = 'muted';
+  summary.textContent = `Тесты: ${tests.ok ? 'PASS' : 'FAIL'} · стоимость: ${Number(payload.cost || 0).toFixed(2)} ₽ · оценка: ${Number(payload.est_rub || 0).toFixed(2)} ₽`;
+  ui.agentReview.append(summary);
+  if (payload.diff) ui.agentReview.append(makeCodeCard('diff', payload.diff));
+  if (tests.output) ui.agentReview.append(makeCodeCard('tests', tests.output));
+}
+
+function loadAgentDiff(taskId) {
+  request('get_diff', { id: taskId })
+    .then((reply) => {
+      if (!reply.ok) { showToast(reply.error || 'diff недоступен'); return; }
+      showAgentReview({ id: taskId, diff: reply.diff, tests: {}, cost: 0 });
+    })
+    .catch((error) => showToast(`diff: ${error.message || error}`));
+}
+
+function loadAgentPrompt(taskId) {
+  request('get_prompt', { id: taskId })
+    .then((reply) => {
+      if (!reply.ok) { showToast(reply.error || 'промпт недоступен'); return; }
+      showAgentReview({ id: taskId, diff: '', tests: {}, cost: 0 });
+      if (ui.agentReview) ui.agentReview.append(makeCodeCard('prompt', reply.text || ''));
+    })
+    .catch((error) => showToast(`промпт: ${error.message || error}`));
+}
+
+function agentConfirm(taskId, ok) {
+  setAgentState(ok ? 'применяю после подтверждения…' : 'отклоняю…');
+  request('agent_confirm', { id: taskId, ok: Boolean(ok) }, 120000)
+    .then((reply) => {
+      setAgentState(reply.summary || reply.error || `state: ${reply.state || '—'}`);
+      loadAgentTasks();
+    })
+    .catch((error) => setAgentState(`ошибка: ${error.message || error}`));
+}
+
+function agentRollback(taskId) {
+  setAgentState('откатываю…');
+  request('agent_rollback', { id: taskId }, 120000)
+    .then((reply) => {
+      setAgentState(reply.summary || reply.error || 'откат выполнен');
+      loadAgentTasks();
+    })
+    .catch((error) => setAgentState(`ошибка: ${error.message || error}`));
+}
+
+function startAgent(kind, topic, mode = 'B') {
+  if (!String(topic || '').trim()) { showToast('Опиши задачу'); return; }
+  setAgentState('планирую…');
+  request('agent_start', { kind, topic, mode }, 30000)
+    .then((reply) => {
+      if (!reply.ok) { setAgentState(reply.error || 'не удалось создать задачу'); return; }
+      setAgentState(`задача ${reply.id}: ${reply.state} · ${Number(reply.est_rub || 0).toFixed(2)} ₽`);
+      loadAgentTasks();
+    })
+    .catch((error) => setAgentState(`ошибка: ${error.message || error}`));
+}
+
+function initSelfLearning() {
+  if (ui.agentStart) {
+    ui.agentStart.addEventListener('click', () => {
+      startAgent(
+        String(ui.agentKind && ui.agentKind.value || 'fix'),
+        String(ui.agentTopic && ui.agentTopic.value || ''),
+        String(ui.agentMode && ui.agentMode.value || 'B'),
+      );
+    });
+  }
+  if (ui.agentRefresh) ui.agentRefresh.addEventListener('click', loadAgentTasks);
+  if (ui.skillInstall) {
+    ui.skillInstall.addEventListener('click', () => {
+      request('catalog_list')
+        .then((reply) => {
+          const skills = Array.isArray(reply.skills) ? reply.skills : [];
+          if (!skills.length) { showToast('Каталог пуст'); return; }
+          const first = skills[0];
+          startAgent('install', first.name || first.repo || '', 'B');
+          setAgentState(`каталог: ${skills.map((item) => item.name).join(', ')}`);
+        })
+        .catch((error) => showToast(`каталог: ${error.message || error}`));
+    });
+  }
+  loadAgentTasks();
+}
+
 
 function setChatState(text) {
   if (ui.chatState) ui.chatState.textContent = text;
@@ -921,6 +1099,137 @@ function chatSourceLabel(source) {
   return source === 'voice' ? 'голос' : source === 'text' ? 'текст' : '';
 }
 
+function escapeHTML(text) {
+  return String(text == null ? '' : text).replace(/[&<>"']/g, (ch) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+  ));
+}
+
+function copyText(raw) {
+  const text = String(raw == null ? '' : raw);
+  const done = () => showToast('Скопировано ✓');
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(raw).then(done).catch(() => fallbackCopy(text, done));
+    return;
+  }
+  fallbackCopy(text, done);
+}
+
+function fallbackCopy(text, done) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  try {
+    area.select();
+    if (!document.execCommand || !document.execCommand('copy')) throw new Error('copy rejected');
+    if (typeof done === 'function') done();
+  } catch (_) {
+    showToast('Не удалось скопировать');
+  } finally {
+    area.remove();
+  }
+}
+
+function makeCodeCard(lang, raw) {
+  const card = document.createElement('div');
+  card.className = 'code-card';
+  const head = document.createElement('div');
+  head.className = 'code-head';
+  const label = document.createElement('span');
+  label.className = 'code-lang';
+  label.textContent = String(lang || 'text');
+  const actions = document.createElement('div');
+  actions.className = 'code-actions';
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'code-copy';
+  copy.textContent = 'Копировать';
+  copy.addEventListener('click', () => {
+    copyText(raw);
+    copy.textContent = 'Скопировано ✓';
+    setTimeout(() => { copy.textContent = 'Копировать'; }, 1500);
+  });
+  actions.append(copy);
+  const lines = String(raw || '').split('\n').length;
+  let toggle = null;
+  if (lines > 12) {
+    card.classList.add('long');
+    toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'code-toggle';
+    toggle.textContent = 'Свернуть';
+    toggle.addEventListener('click', () => {
+      card.classList.toggle('collapsed');
+      toggle.textContent = card.classList.contains('collapsed') ? 'Развернуть' : 'Свернуть';
+    });
+    actions.append(toggle);
+  }
+  head.append(label, actions);
+  const body = document.createElement('pre');
+  body.className = 'code-body';
+  const code = document.createElement('code');
+  code.textContent = String(raw || '');
+  body.append(code);
+  card.append(head, body);
+  return card;
+}
+
+function renderInlineText(text) {
+  const fragment = document.createDocumentFragment();
+  String(text || '').split(/(`[^`\n]+`)/g).forEach((part) => {
+    if (!part) return;
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      const code = document.createElement('code');
+      code.textContent = part.slice(1, -1);
+      fragment.append(code);
+      return;
+    }
+    fragment.append(document.createTextNode(part));
+  });
+  return fragment;
+}
+
+function renderMessage(text) {
+  const raw = String(text == null ? '' : text);
+  const fragment = document.createDocumentFragment();
+  if (!raw.trim()) return fragment;
+  const promptLike = raw.includes('ЗАДАЧА:') && raw.includes('ПРИЁМКА:');
+  const fence = /```(\w*)\n?([\s\S]*?)```/g;
+  let last = 0;
+  let match;
+  let hasFence = false;
+  while ((match = fence.exec(raw)) !== null) {
+    hasFence = true;
+    const before = raw.slice(last, match.index);
+    if (before.trim()) addTextParagraphs(fragment, before);
+    fragment.append(makeCodeCard(match[1] || 'text', match[2]));
+    last = match.index + match[0].length;
+  }
+  if (!hasFence && promptLike) {
+    fragment.append(makeCodeCard('prompt', raw));
+    return fragment;
+  }
+  const tail = raw.slice(last);
+  if (tail.trim()) addTextParagraphs(fragment, tail);
+  return fragment;
+}
+
+function addTextParagraphs(fragment, text) {
+  String(text || '').split(/\n{2,}/).forEach((block) => {
+    if (!block.trim()) return;
+    const paragraph = document.createElement('p');
+    paragraph.className = 'chat-text-p';
+    paragraph.append(renderInlineText(block));
+    fragment.append(paragraph);
+  });
+}
+
+window.renderMessage = renderMessage;
+window.renderCodeCard = makeCodeCard;
+
 function addChatTurn(turn, { autoScroll = true } = {}) {
   if (!ui.chatFeed || !turn || !turn.text) return;
   const role = turn.role === 'user' ? 'user' : turn.role === 'kivi' ? 'kivi' : '';
@@ -934,7 +1243,7 @@ function addChatTurn(turn, { autoScroll = true } = {}) {
   el.dataset.role = turn.role;
   const text = document.createElement('div');
   text.className = 'chat-bubble-text';
-  text.textContent = String(turn.text);
+  text.append(renderMessage(turn.text));
   bubble.append(text);
   const meta = document.createElement('div');
   meta.className = 'chat-meta';
@@ -1091,6 +1400,7 @@ function initNav() {
       if (page === 'memory') loadMemory(memoryKind);
       if (page === 'skills') loadSkills();
       if (page === 'gaps') loadGaps();
+      if (page === 'selflearn') loadAgentTasks();
       if (page === 'settings') {
         // Сначала устройства (один pending-запрос в socket), тесты — следом.
         loadDevices();
@@ -1196,6 +1506,7 @@ function init() {
   initMemory();
   initSkills();
   initGaps();
+  initSelfLearning();
   initSchedule();
   initChat();
   initTests();

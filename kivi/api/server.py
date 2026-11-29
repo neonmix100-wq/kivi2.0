@@ -164,6 +164,7 @@ class ApiServer:
         self._test_lock = threading.Lock()
         self._test_running: str | None = None
         self._test_process: subprocess.Popen[str] | None = None
+        self._agent: Any | None = None
 
     # --- жизненный цикл ---
 
@@ -931,6 +932,74 @@ class ApiServer:
         except Exception:  # noqa: BLE001 - клиент мог отвалиться
             pass
 
+    # --- агент самообучения ---
+
+    def _agent_notify(self, event: str, payload: dict[str, Any]) -> None:
+        body = dict(payload or {})
+        self.broadcast({"event": str(event), **body})
+        if str(event) == "agent_state":
+            self.broadcast(
+                {
+                    "event": "info",
+                    "text": f"агент {body.get('id', '')}: {body.get('state', '')} "
+                    f"({float(body.get('cost_so_far') or 0):.2f} ₽)",
+                }
+            )
+
+    def agent_service(self) -> Any:
+        """Ленивый оркестратор: OpenCode/worktree создаются только при задаче."""
+        if self._agent is not None:
+            return self._agent
+        from kivi.agent import AgentOrchestrator
+        from kivi.config import load_config
+
+        raw = (load_config().model_dump().get("agent") or {})
+        self._agent = AgentOrchestrator(raw, notify=self._agent_notify)
+        return self._agent
+
+    def agent_start(
+        self, kind: str, topic: str, mode: str = "B", source: str = ""
+    ) -> dict[str, Any]:
+        return self.agent_service().start(
+            kind, topic, mode=mode, source=source
+        )
+
+    def agent_status(self, task_id: str = "") -> Any:
+        return self.agent_service().status(task_id or None)
+
+    def agent_list(self) -> Any:
+        return self.agent_service().list()
+
+    def agent_confirm(self, task_id: str, ok: bool) -> dict[str, Any]:
+        return self.agent_service().confirm(task_id, bool(ok))
+
+    def agent_rollback(self, task_id: str) -> dict[str, Any]:
+        return self.agent_service().rollback(task_id)
+
+    def agent_diff(self, task_id: str) -> dict[str, Any]:
+        return self.agent_service().diff(task_id)
+
+    def agent_cost(self, task_id: str) -> dict[str, Any]:
+        return self.agent_service().cost_estimate(task_id)
+
+    def agent_prompt(self, task_id: str) -> dict[str, Any]:
+        task = self.agent_status(task_id)
+        if not isinstance(task, dict) or "id" not in task:
+            return {"ok": False, "error": "agent: задача не найдена"}
+        path = Path(str(task.get("prompt_path") or ""))
+        if not path.exists():
+            return {"ok": False, "error": "промпт ещё не сохранён", "path": str(path)}
+        try:
+            return {"ok": True, "path": str(path), "text": path.read_text(encoding="utf-8")}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc), "path": str(path)}
+
+    def catalog_list(self) -> dict[str, Any]:
+        return {"ok": True, "skills": self.agent_service().catalog.list()}
+
+    def catalog_add(self, repo: str, ref: str = "HEAD", confirm: bool = False) -> dict[str, Any]:
+        return self.agent_service().catalog.add(repo, ref, confirm=bool(confirm))
+
     async def _handle_message(self, websocket: Any, raw: str | bytes) -> None:
         try:
             message = json.loads(raw)
@@ -977,6 +1046,59 @@ class ApiServer:
                 str(message.get("kind") or ""),
                 str(message.get("mode") or ""),
                 str(message.get("device_name") or ""),
+            )
+            await self._reply(websocket, result)
+        elif command == "agent_start":
+            result = await asyncio.to_thread(
+                self.agent_start,
+                str(message.get("kind") or "fix"),
+                str(message.get("topic") or ""),
+                str(message.get("mode") or "B"),
+                str(message.get("source") or ""),
+            )
+            await self._reply(websocket, result)
+        elif command == "agent_status":
+            await self._reply(
+                websocket,
+                {"ok": True, "task": self.agent_status(str(message.get("id") or ""))},
+            )
+        elif command == "agent_list":
+            await self._reply(websocket, {"ok": True, "tasks": self.agent_list()})
+        elif command == "agent_confirm":
+            result = await asyncio.to_thread(
+                self.agent_confirm,
+                str(message.get("id") or ""),
+                bool(message.get("ok")),
+            )
+            await self._reply(websocket, result)
+        elif command == "agent_rollback":
+            result = await asyncio.to_thread(
+                self.agent_rollback, str(message.get("id") or "")
+            )
+            await self._reply(websocket, result)
+        elif command == "get_diff":
+            result = await asyncio.to_thread(
+                self.agent_diff, str(message.get("id") or "")
+            )
+            await self._reply(websocket, result)
+        elif command == "get_cost_estimate":
+            result = await asyncio.to_thread(
+                self.agent_cost, str(message.get("id") or "")
+            )
+            await self._reply(websocket, result)
+        elif command == "get_prompt":
+            result = await asyncio.to_thread(
+                self.agent_prompt, str(message.get("id") or "")
+            )
+            await self._reply(websocket, result)
+        elif command == "catalog_list":
+            await self._reply(websocket, self.catalog_list())
+        elif command == "catalog_add":
+            result = await asyncio.to_thread(
+                self.catalog_add,
+                str(message.get("repo") or ""),
+                str(message.get("ref") or "HEAD"),
+                bool(message.get("confirm")),
             )
             await self._reply(websocket, result)
         elif command == "get_gaps":

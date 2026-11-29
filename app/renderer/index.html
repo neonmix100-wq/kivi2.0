@@ -46,6 +46,7 @@
           <button class="nav-item" data-page="memory">Память</button>
           <button class="nav-item" data-page="skills">Скиллы</button>
           <button class="nav-item" data-page="gaps">Пробелы</button>
+          <button class="nav-item" data-page="selflearn">Самообучение</button>
           <button class="nav-item" data-page="settings">Настройки</button>
         </nav>
 
@@ -226,6 +227,29 @@
           </article>
         </section>
 
+        <section class="page" id="page-selflearn">
+          <div class="page-head">
+            <div><h1>Самообучение</h1><p>Диагностика, промпты, код в песочнице — применение только после ревью.</p></div>
+            <button class="ghost-btn" id="btn-agent-refresh">Обновить</button>
+          </div>
+          <article class="panel">
+            <div class="agent-form">
+              <select id="agent-kind">
+                <option value="fix">Исправить</option>
+                <option value="feature">Функция</option>
+                <option value="generate">Новый скилл</option>
+                <option value="install">Установить скилл</option>
+              </select>
+              <input id="agent-topic" placeholder="Что сделать?">
+              <select id="agent-mode"><option value="B">B — код в песочнице</option><option value="A">A — только промпт</option></select>
+              <button class="ghost-btn" id="btn-agent-start">Запустить</button>
+            </div>
+            <div class="agent-list" id="agent-tasks"></div>
+            <div class="muted" id="agent-state"></div>
+            <div class="agent-review" id="agent-review" hidden></div>
+          </article>
+        </section>
+
         <section class="page" id="page-skills">
           <div class="page-head">
             <div><h1>Скиллы</h1><p>Статистика, включение и тестовый вызов.</p></div>
@@ -234,6 +258,7 @@
           <article class="panel">
             <div class="skills-list" id="skills-list"></div>
             <div class="muted" id="skills-state"></div>
+            <button class="ghost-btn" id="btn-skill-install">Установить из каталога</button>
           </article>
         </section>
 

@@ -202,6 +202,7 @@ fallback_local_and_warn`.
 | `kivi/skills/broker.py` | Единственный API скилла: сеть/файлы/tools по permissions |
 | `kivi/skills/planner.py` | Планировщик: LLM JSON + difflib-подсказка, route chat/skill/search/action_gap |
 | `kivi/skills/llm_planner.py` | JSON-ответ планировщика и каталог умений |
+| `kivi/agent/` | Оркестратор самообучения: worktree, catalog, cost, audit, review/apply/rollback |
 | `kivi/skills/gap_closer.py` | Попытка закрыть пробел в умениях |
 | `kivi/skills/gaps.py` | Таблица `capability_gaps` в `data/kivi.db` |
 | `kivi/skills/search.py` | DDGS-бэкенды, кэш, deep-read страниц, reformulate, summarize |
@@ -276,6 +277,7 @@ fallback_local_and_warn`.
 | `skills` | `dir: skills`, `installed_dir: skills/installed`, auto-disable 3, timeout 30 с; `files_roots` (Downloads/Documents/Desktop/D:\), `files_exclude` (.env, *.db, node_modules, .git, Windows, Program Files); browser/vision/music/telegram/home/rag | Реестр, политика и файловые корни |
 | `planner` | `strategy: llm_with_fallback`, `catalog_max_tokens: 400`, `fallback_on_parse_error: true` | Планировщик умений |
 | `gap_closer` | `min_frequency: 3`, `reactivate_threshold: 0.7`, `compose_enabled: true`, `ask_enabled: true` | Закрытие пробелов |
+| `agent` | `max_iterations: 3`, `max_task_rub: 5`, `confirm_above_rub: 0.3`, `worktree_dir: data/agent_work`, `prompts_dir: data/prompts` | Самообучение: песочница, лимиты, review |
 | `search` | `enabled: true`, `max_results: 3`, `timeout_s: 15`, `fact_keywords` (кто/что/когда/…) | DuckDuckGo |
 | `conversation` | `enabled: true`, `silence_s: 8`, `end_phrases` (конец диалога/заверши диалог/отбой), `greeting_phrases` | Окно диалога |
 | `memory` | `enabled: true`, `vault_path: memory`, kinds profile/schedule/tasks/topics/people, reflect 20 реплик/10 мин/60 с/300 с, `retrieve_k: 4`, `embed_model: baai/bge-m3` | Долгая память |
@@ -426,6 +428,13 @@ timeout 300 с.
 - [x] **Контекстный chat:** длинные/мета-реплики не уходят в `action_gap`/манифест;
   `почему не можешь`, жалобы на скрипты и повтор — chat по истории; повтор одного
   ответа 2+ раза за сессию принудительно переспрашивается без повтора.
+- [x] **Самообучение:** диагностика/промпты/код в git-worktree, тесты до review
+  (fix-loop ≤3), diff и стоимость в review, apply/merge только после confirm,
+  rollback через revert, audit `data/logs/agent_audit.jsonl`; установка скиллов
+  из whitelist-каталога с sha256/sandbox/регрессиями.
+- [x] **Код-окна в чате:** fenced-блоки и промпты отображаются как `code-card`
+  с языком, копированием точного raw, сворачиванием длинных блоков; весь
+  модельный текст экранируется.
 - [x] **Память и рутина:** markdown-vault, SQLite-сессии, рефлексия, targeted recall,
   напоминания с датой, confirm перед очисткой.
 - [x] **Поиск:** DDGS api/html/lite, reformulate, summary, кэш 600 с и отдельный

@@ -111,6 +111,13 @@ planner:
   catalog_max_tokens: 400        # компактный каталог: name + 3 triggers
   fallback_on_parse_error: true  # битый JSON -> difflib-подсказка/chat (не gap)
 
+agent:
+  max_iterations: 3
+  max_task_rub: 5
+  confirm_above_rub: 0.3
+  worktree_dir: "data/agent_work"
+  prompts_dir: "data/prompts"
+
 gap_closer:
   min_frequency: 3          # пытаться закрыть пробел после 3 запросов
   reactivate_threshold: 0.7 # difflib-порог похожести имени/триггеров
