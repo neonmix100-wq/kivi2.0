@@ -174,6 +174,41 @@ def main() -> int:
     results.append(check("длинная мета -> chat", route == "chat", route))
     results.append(check("длинная мета не action_gap", route != "action_gap", route))
     results.append(check("длинная мета -> живой ответ", bool(response), response))
+    text_chat = next(
+        (
+            call
+            for call in reversed(router.calls)
+            if call["task_type"] == "chat" and call["user"] == long_text
+        ),
+        None,
+    )
+    results.append(
+        check(
+            "source=text -> chat max_tokens=900",
+            text_chat is not None and text_chat["max_tokens"] == 900,
+            str(text_chat["max_tokens"] if text_chat else None),
+        )
+    )
+
+    voice_response, voice_route = loop.handle_command(
+        "коротко о себе", source="voice", speak=False
+    )
+    voice_chat = next(
+        (
+            call
+            for call in reversed(router.calls)
+            if call["task_type"] == "chat" and call["user"] == "коротко о себе"
+        ),
+        None,
+    )
+    results.append(check("голосовой chat отвечен", bool(voice_response), voice_response))
+    results.append(
+        check(
+            "source=voice -> chat max_tokens=400",
+            voice_chat is not None and voice_chat["max_tokens"] == 400,
+            str(voice_chat["max_tokens"] if voice_chat else None),
+        )
+    )
 
     response, route = loop.handle_command(
         "абракадабра без смысла", source="text", speak=False

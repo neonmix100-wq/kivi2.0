@@ -82,6 +82,12 @@ brain:
     memory: cheap
     code: opencode_cli
     vision: vision
+  max_tokens:
+    chat_text: 900       # текстовый чат: развёрнутый ответ
+    chat_voice: 400      # голос: короче, чтобы не затягивать реплику
+    planner: 512         # компактный JSON планировщика
+    compose: 120         # формулировка facts
+    summarize: 200       # сводка поиска
   escalation:
     max_attempts_cheap: 3
     then: coder
@@ -103,7 +109,7 @@ vision:
 planner:
   strategy: llm_with_fallback    # llm_with_fallback | llm_only | fuzzy_only
   catalog_max_tokens: 400        # компактный каталог: name + 3 triggers
-  fallback_on_parse_error: true  # битый JSON/чужое имя скилла -> старый difflib
+  fallback_on_parse_error: true  # битый JSON -> difflib-подсказка/chat (не gap)
 
 gap_closer:
   min_frequency: 3          # пытаться закрыть пробел после 3 запросов

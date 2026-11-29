@@ -872,6 +872,7 @@ class WakeLoop:
                         started,
                         speak=bool(speak),
                         avoid_repeat=repeat_previous,
+                        source=src,
                     )
                     forced_repeat = True
                 elif plan is not None and plan.get("skill") is not None:
@@ -909,7 +910,7 @@ class WakeLoop:
                     )
                 else:
                     response = self._answer_chat_collect(
-                        text, plan, started, speak=bool(speak)
+                        text, plan, started, speak=bool(speak), source=src
                     )
                 # Если ответ совпал с уже повторявшимся текстом, а озвучки ещё
                 # не было (текстовый канал) — переспрашиваем chat с guard.
@@ -928,6 +929,7 @@ class WakeLoop:
                         started,
                         speak=False,
                         avoid_repeat=response,
+                        source=src,
                     )
                     if retry:
                         response = retry
@@ -1231,16 +1233,19 @@ class WakeLoop:
         session = self._get_session()
         memory = self._memory_block(command)
         system_text = self._system_prompt(memory)
+        chat_tokens = self._brain_max_tokens("chat_voice", 400)
         messages = (
             [{"role": "system", "content": system_text}]
             + session.history()
             + [{"role": "user", "content": command}]
         )
         wake_log.info(
-            "THINKING -> chat: {!r} (в контексте {} реплик, память {} символов)",
+            "THINKING -> chat: {!r} (в контексте {} реплик, память {} символов, "
+            "max_tokens={})",
             command,
             len(messages) - 2,
             len(memory),
+            chat_tokens,
         )
         self.state = "THINKING"
 
@@ -1258,14 +1263,14 @@ class WakeLoop:
                 wake_log.warning("роутер не задан — команду не обрабатываю: {!r}", command)
             elif hasattr(self.router, "complete_stream"):
                 for chunk in stream_safe(
-                    self.router, messages, task_type="chat", max_tokens=600
+                    self.router, messages, task_type="chat", max_tokens=chat_tokens
                 ):
                     parts.append(chunk)
                     speaker.feed(chunk)
             else:
                 # Заглушки (например, DryRouter в смоуке) умеют только complete.
                 result = complete_safe(
-                    self.router, messages, task_type="chat", max_tokens=600
+                    self.router, messages, task_type="chat", max_tokens=chat_tokens
                 )
                 self._cost["chat"] += float((result or {}).get("cost_rub") or 0.0)
                 text = str((result or {}).get("text") or "")
@@ -1316,11 +1321,16 @@ class WakeLoop:
         *,
         speak: bool,
         avoid_repeat: str | None = None,
+        source: str = "voice",
     ) -> str:
         """Разговорный путь без записи в session; озвучка по флагу speak."""
         session = self._get_session()
         memory = self._memory_block(command)
         system_text = self._system_prompt(memory)
+        chat_tokens = self._brain_max_tokens(
+            "chat_text" if source == "text" else "chat_voice",
+            900 if source == "text" else 400,
+        )
         if avoid_repeat:
             system_text += (
                 "\n\nВАЖНО: не повторяй предыдущий ответ дословно и не отвечай "
@@ -1334,11 +1344,13 @@ class WakeLoop:
             + [{"role": "user", "content": command}]
         )
         wake_log.info(
-            "THINKING -> chat: {!r} (в контексте {} реплик, память {} символов, speak={})",
+            "THINKING -> chat: {!r} (в контексте {} реплик, память {} символов, "
+            "speak={}, max_tokens={})",
             command,
             len(messages) - 2,
             len(memory),
             speak,
+            chat_tokens,
         )
         self.state = "THINKING"
         parts: list[str] = []
@@ -1358,13 +1370,13 @@ class WakeLoop:
                 wake_log.warning("роутер не задан — команду не обрабатываю: {!r}", command)
             elif speaker is not None and hasattr(self.router, "complete_stream"):
                 for chunk in stream_safe(
-                    self.router, messages, task_type="chat", max_tokens=600
+                    self.router, messages, task_type="chat", max_tokens=chat_tokens
                 ):
                     parts.append(chunk)
                     speaker.feed(chunk)
             else:
                 result = complete_safe(
-                    self.router, messages, task_type="chat", max_tokens=600
+                    self.router, messages, task_type="chat", max_tokens=chat_tokens
                 )
                 self._cost["chat"] += float((result or {}).get("cost_rub") or 0.0)
                 text = str((result or {}).get("text") or "")
@@ -1742,6 +1754,17 @@ class WakeLoop:
         self._prev_answer_norm = key
 
     # --- долгая память ---
+
+    def _brain_max_tokens(self, kind: str, default: int) -> int:
+        """Лимит OUT-токенов из brain.max_tokens (fallback — безопасный default)."""
+        try:
+            section = self.settings.section("brain") or {}
+            limits = section.get("max_tokens") or {}
+            if isinstance(limits, dict):
+                return max(1, int(limits.get(kind) or default))
+        except Exception as exc:  # noqa: BLE001 - конфиг не должен ронять ответ
+            wake_log.debug("brain.max_tokens.{} не прочитан: {}", kind, exc)
+        return max(1, int(default))
 
     def _system_prompt(self, memory: str = "") -> str:
         """Персона + манифест возможностей + память.

@@ -270,11 +270,11 @@ fallback_local_and_warn`.
 | `audio` | `hostapi: Windows WASAPI`; список — только WASAPI-устройства (без MME/DS/WDM-KS, пустых имён и дублей); дефолт — live-выбор Windows (COM `IMMDeviceEnumerator`), имена `input_device_name`/`output_device_name` только fallback; capture — native sr; target 16000; playback 48000; `soxr`; mono; block 32 мс; `aec: false` | Звук, устройства и ресемплинг |
 | `audio.echo` | `enabled: true`, `corr_threshold: 0.6`, `tail_ms: 600`, `max_delay_ms: 400` | Эхо-гейт |
 | `stt` | `primary: local`, `fallback: polza`, `model: large-v3-turbo`, `compute_type: int8_float16`, `language: ru`, `beam_size: 1` | Распознавание |
-| `brain` | orchestrator/tiers cheap/coder/vision/strong, routing (`chat`/`intent`/`compose`/`summarize`/`memory` → **cheap**; `code` → opencode_cli; `vision` → vision), escalation cheap→coder→strong (3→2), `budget.monthly_rub: 3000`, `warn_at: 0.8`, `per_turn_warn_rub: 0.5`, `timezone: Asia/Novosibirsk` | LLM-маршруты и деньги |
+| `brain` | orchestrator/tiers cheap/coder/vision/strong, routing (`chat`/`intent`/`compose`/`summarize`/`memory` → **cheap**; `code` → opencode_cli; `vision` → vision), escalation cheap→coder→strong (3→2), `max_tokens` (`chat_text: 900`, `chat_voice: 400`, `planner: 512`, `compose: 120`, `summarize: 200`), `budget.monthly_rub: 3000`, `warn_at: 0.8`, `per_turn_warn_rub: 0.5`, `timezone: Asia/Novosibirsk` | LLM-маршруты и деньги |
 | `brain.local` | `model: qwen3-14b-instruct-q4_k_m`, `ctx: 8192`, `gpu_layers: all` | Резервный локальный профиль |
 | `tts` | `primary: polza_gemini`, `google/gemini-3.8-flash-tts`, `voice: Leda`, `streaming: true`, `base64_response: true`, `audio_format: mp3` | Голос; голос менять нельзя |
 | `skills` | `dir: skills`, `installed_dir: skills/installed`, auto-disable 3, timeout 30 с; `files_roots` (Downloads/Documents/Desktop/D:\), `files_exclude` (.env, *.db, node_modules, .git, Windows, Program Files); browser/vision/music/telegram/home/rag | Реестр, политика и файловые корни |
-| `planner` | `strategy: llm_with_fallback`, `catalog_max_tokens: 600`, `fallback_on_parse_error: true` | Планировщик умений |
+| `planner` | `strategy: llm_with_fallback`, `catalog_max_tokens: 400`, `fallback_on_parse_error: true` | Планировщик умений |
 | `gap_closer` | `min_frequency: 3`, `reactivate_threshold: 0.7`, `compose_enabled: true`, `ask_enabled: true` | Закрытие пробелов |
 | `search` | `enabled: true`, `max_results: 3`, `timeout_s: 15`, `fact_keywords` (кто/что/когда/…) | DuckDuckGo |
 | `conversation` | `enabled: true`, `silence_s: 8`, `end_phrases` (конец диалога/заверши диалог/отбой), `greeting_phrases` | Окно диалога |
@@ -472,10 +472,11 @@ timeout 300 с.
   режется до последней границы предложения (`. ! ? …`) с «…»; повтор с
   `max_tokens*2` делается только если после обрезки пусто. `verify` падает лишь
   на пустом/мусорном/не-русском ответе (chat/summarize).
-- Лимиты OUT-токенов: planner 512 (компактный JSON без прозы), chat 600,
-  compose 120, summarize 200. Компактный промпт планировщика: каталог
-  `name + 3 triggers`, манифест ~120 токенов, история — последняя пара реплик,
-  команда обрезана до 600 символов (полный текст остаётся для chat).
+- Лимиты OUT-токенов: planner 512 (компактный JSON без прозы), chat text 900 /
+  voice 400 (`brain.max_tokens`), compose 120, summarize 200. Компактный промпт
+  планировщика: каталог `name + 3 triggers`, манифест ~120 токенов, история —
+  последняя пара реплик, команда обрезана до 600 символов (полный текст остаётся
+  для chat).
 - Кэш TTS для ответов скиллов: `data/tts_cache/skills/<sha256(text)>.mp3` без
   ограничения длины (детерминированные ответы), стриминговый чат не кэшируется.
 - Стоимость: turn-лог пишет `cost=…₽` и `cost_breakdown={planner, compose, chat,

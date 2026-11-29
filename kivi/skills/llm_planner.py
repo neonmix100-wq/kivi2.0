@@ -124,6 +124,20 @@ def _planner_config() -> dict[str, Any]:
         return {}
 
 
+def _planner_max_tokens() -> int:
+    """Лимит planner из brain.max_tokens.planner (default 512)."""
+    try:
+        from kivi.config import load_config
+
+        brain = load_config().model_dump().get("brain") or {}
+        limits = brain.get("max_tokens") or {}
+        if isinstance(limits, dict):
+            return max(1, int(limits.get("planner") or PLANNER_MAX_TOKENS))
+    except Exception as exc:  # noqa: BLE001 - конфиг не должен ронять планировщик
+        logger.debug("планировщик: brain.max_tokens.planner не прочитан: {}", exc)
+    return PLANNER_MAX_TOKENS
+
+
 def _catalog_tokens() -> int:
     """Лимит каталога в токенах: planner.catalog_max_tokens или 600."""
     raw = _planner_config().get("catalog_max_tokens")
@@ -396,7 +410,7 @@ def plan_with_llm(
     try:
         active_router = router if router is not None else _default_router()
         result = complete_safe(
-            active_router, messages, task_type="intent", max_tokens=PLANNER_MAX_TOKENS
+            active_router, messages, task_type="intent", max_tokens=_planner_max_tokens()
         )
     except Exception as exc:  # noqa: BLE001 - сеть/бюджет/провайдер
         elapsed = (time.perf_counter() - started) * 1000.0
