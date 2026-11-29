@@ -105,11 +105,7 @@ class VAD:
             audio.vad_end_silence_ms if min_silence_ms is None else min_silence_ms
         )
         self.min_silence_samples = int(self.samplerate * silence_ms / 1000.0)
-        if self.input_samplerate % self.samplerate != 0:
-            raise ValueError(
-                f"{self.input_samplerate} Гц нельзя свести к {self.samplerate} Гц "
-                "целым коэффициентом (см. audio.capture_samplerate / target_samplerate)"
-            )
+        # Ресемплер soxr понимает и нецелый коэффициент (44100 -> 16000).
 
         model_file = Path(model_path) if model_path is not None else ensure_model()
         options = ort.SessionOptions()
@@ -158,6 +154,18 @@ class VAD:
     def stream_seconds(self) -> float:
         """Сколько секунд аудио уже прошло через VAD (в часах захвата)."""
         return self._fed / self.samplerate + self.clock_offset
+
+    def set_input_samplerate(self, samplerate: int) -> None:
+        """Сменить частоту микрофона (native устройства) и сбросить состояние."""
+        value = int(samplerate or 0)
+        if value <= 0 or value == self.input_samplerate:
+            return
+        self.input_samplerate = value
+        self._resampler = soxr.ResampleStream(
+            value, self.samplerate, 1, dtype="float32", quality="HQ"
+        )
+        self.reset()
+        logger.info("VAD: вход {} Гц -> {} Гц", value, self.samplerate)
 
     def feed_block(
         self, pcm: bytes | bytearray | memoryview | np.ndarray

@@ -135,27 +135,55 @@ def _find_output_substring(name: str, hostapi: str = "") -> tuple[int, str] | No
     return (best[2], best[3]) if best is not None else None
 
 
+def _manager_output() -> tuple[int, str, int, str]:
+    """(index, name, sr, mode) текущего выхода из DeviceManager."""
+    from kivi.audio.devices import get_device_manager
+
+    current = get_device_manager().current("output")
+    return (
+        int(current["id"]),
+        str(current.get("name") or ""),
+        int(current.get("sr") or 0),
+        str(current.get("mode") or "system"),
+    )
+
+
 def resolve_output_device(*, force: bool = False) -> tuple[int, str, int]:
-    """(index, name, samplerate) выхода; системный default — если имя пустое."""
+    """(index, name, samplerate) выхода из DeviceManager (кэш 2 с)."""
     global _OUTPUT_CACHE, _OUTPUT_LAST
     now = time.monotonic()
     with _OUTPUT_LOCK:
         if not force and _OUTPUT_CACHE is not None and now - _OUTPUT_CACHE[0] < OUTPUT_CACHE_S:
             return _OUTPUT_CACHE[1]
 
-        configured, configured_api = _config()
-        found = _find_output_substring(configured, configured_api) if configured else None
-        if configured and found is None:
+        index: int
+        name: str
+        device_sr: int
+        mode = "system"
+        try:
+            index, name, device_sr, mode = _manager_output()
+        except Exception as exc:  # noqa: BLE001 - enumerate упал -> fallback конфига
             logger.warning(
-                "аудио: выход {!r} не найден — использую системный default", configured
+                "аудио: менеджер устройств недоступен ({}), беру config/системный",
+                type(exc).__name__,
             )
-        if found is None:
-            found = _default_output()
-        if found is None:
-            raise RuntimeError("аудио: не найдено ни одного устройства вывода")
-        index, name = found
+            configured, configured_api = _config()
+            found = _find_output_substring(configured, configured_api) if configured else None
+            if configured and found is None:
+                logger.warning(
+                    "аудио: выход {!r} не найден — использую системный default", configured
+                )
+            if found is None:
+                found = _default_output()
+            if found is None:
+                raise RuntimeError("аудио: не найдено ни одного устройства вывода")
+            index, name = found
+            device_sr = 0
+
         device = _query(index)
-        result = (int(index), str(name), _samplerate(device, index))
+        if device_sr <= 0:
+            device_sr = _samplerate(device, index)
+        result = (int(index), str(name), int(device_sr))
 
         if _OUTPUT_LAST is not None and (
             _OUTPUT_LAST[0] != result[0] or _OUTPUT_LAST[1] != result[1]
@@ -164,11 +192,11 @@ def resolve_output_device(*, force: bool = False) -> tuple[int, str, int]:
         _OUTPUT_LAST = result
         _OUTPUT_CACHE = (now, result)
         logger.debug(
-            "аудио: выход [{}] {}, {} Гц (config={!r})",
+            "аудио: выход [{}] {}, {} Гц (mode={})",
             result[0],
             result[1],
             result[2],
-            configured,
+            mode,
         )
         return result
 
@@ -211,6 +239,16 @@ def _channels(device_index: int, samplerate: int) -> int:
 
 
 def _mic_samplerate() -> int:
+    """Native частота текущего микрофона (для PlaybackRef), fallback — config."""
+    try:
+        from kivi.audio.devices import get_device_manager
+
+        return int(get_device_manager().current("input").get("sr") or 0) or _config_mic_sr()
+    except Exception:  # noqa: BLE001 - менеджер/устройства недоступны
+        return _config_mic_sr()
+
+
+def _config_mic_sr() -> int:
     try:
         from kivi.config import get_settings
 

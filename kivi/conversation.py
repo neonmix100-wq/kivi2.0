@@ -60,17 +60,34 @@ class Conversation:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings if settings is not None else get_settings()
         audio = self.settings.audio
-        devices = self.settings.devices
-        self.capture = AudioCapture(audio, devices.input_index)
+        self.capture = AudioCapture(audio)
         self.vad = VAD(audio)
         self.recorder = Recorder(audio)
+        self.vad.set_input_samplerate(self.capture.samplerate)
+        self.recorder.set_input_samplerate(self.capture.samplerate)
+        self.capture.on_device_changed = self._on_input_changed
         self.pre_roll_ms = float(audio.pre_roll_ms)
         logger.info(
             "Conversation готов: вход [{}] {}, выход [{}] {}",
-            devices.input_index,
-            devices.input_name,
-            devices.output_index,
-            devices.output_name,
+            self.capture.device_index,
+            self.capture.device_name,
+            self.settings.devices.output_index,
+            self.settings.devices.output_name,
+        )
+
+    def _on_input_changed(
+        self, kind: str, device_index: int, device_name: str, reason: str
+    ) -> None:
+        """Вход переоткрыт: VAD/Recorder — на native-частоту, состояние сброшено."""
+        try:
+            self.vad.set_input_samplerate(self.capture.samplerate)
+            self.recorder.set_input_samplerate(self.capture.samplerate)
+            self.vad.reset()
+            self.recorder.cancel()
+        except Exception as exc:  # noqa: BLE001 - звук важнее лога
+            logger.warning("аудио: сброс VAD/Recorder после смены входа: {}", exc)
+        logger.info(
+            "аудио: вход сменился на [{}] {} ({})", device_index, device_name, reason
         )
 
     # --- LLM ---

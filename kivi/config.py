@@ -71,7 +71,7 @@ class AudioConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     hostapi: str = "Windows WASAPI"
-    input_device_name: str
+    input_device_name: str = ""      # fallback, если enumerate недоступен
     input_fallback_name: str = ""
     input_gain: float = Field(default=1.0, gt=0)
     output_device_name: str = ""
@@ -194,7 +194,8 @@ def _default_output_device() -> tuple[int, str] | None:
     """Системный выход Windows по умолчанию на момент вызова."""
     try:
         pair = sd.default.device
-        index = pair[1] if isinstance(pair, (tuple, list)) and len(pair) > 1 else None
+        raw = pair[1] if pair is not None else None
+        index = int(raw) if raw is not None and int(raw) >= 0 else None
     except Exception:  # noqa: BLE001 - PortAudio мог не инициализироваться
         index = None
     if index is not None:
@@ -206,6 +207,27 @@ def _default_output_device() -> tuple[int, str] | None:
             pass
     for idx, device in enumerate(sd.query_devices()):
         if int(device["max_output_channels"]) > 0:
+            return idx, str(device["name"])
+    return None
+
+
+def _default_input_device() -> tuple[int, str] | None:
+    """Системный микрофон Windows по умолчанию (или первый вход)."""
+    try:
+        pair = sd.default.device
+        raw = pair[0] if pair is not None else None
+        index = int(raw) if raw is not None and int(raw) >= 0 else None
+    except Exception:  # noqa: BLE001 - PortAudio мог не инициализироваться
+        index = None
+    if index is not None:
+        try:
+            device = sd.query_devices(int(index))
+            if int(device["max_input_channels"]) > 0:
+                return int(index), str(device["name"])
+        except Exception:  # noqa: BLE001 - индекс мог устареть
+            pass
+    for idx, device in enumerate(sd.query_devices()):
+        if int(device["max_input_channels"]) > 0:
             return idx, str(device["name"])
     return None
 
@@ -241,10 +263,11 @@ def resolve_audio_devices(audio: AudioConfig) -> AudioDevices:
         )
         hostapi = None
 
-    candidates = [audio.input_device_name]
+    candidates = [str(audio.input_device_name or "").strip()]
     fallback = (audio.input_fallback_name or "").strip()
     if fallback and _norm(fallback) != _norm(audio.input_device_name):
         candidates.append(fallback)
+    candidates = [item for item in candidates if item]
 
     found: tuple[int, str] | None = None
     used_fallback = False
@@ -253,6 +276,13 @@ def resolve_audio_devices(audio: AudioConfig) -> AudioDevices:
         if found is not None:
             used_fallback = position > 0
             break
+    if found is None and not candidates:
+        found = _default_input_device()
+        if found is not None:
+            logger.warning(
+                "audio.input_device_name пуст — использую системный микрофон {!r}",
+                found[1],
+            )
 
     if found is None:
         raise DeviceNotFoundError(
@@ -344,12 +374,37 @@ def load_config(path: Path | None = None) -> Config:
 _settings: Settings | None = None
 
 
+def _devices_from_manager(config: Config) -> AudioDevices:
+    """Индексы устройств из DeviceManager (системный дефолт/prefs), без config-имён."""
+    from kivi.audio.devices import get_device_manager
+
+    manager = get_device_manager()
+    inp = manager.current("input")
+    out = manager.current("output")
+    return AudioDevices(
+        hostapi=config.audio.hostapi,
+        input_index=int(inp["id"]),
+        input_name=str(inp.get("name") or ""),
+        input_used_fallback=False,
+        output_index=int(out["id"]),
+        output_name=str(out.get("name") or ""),
+    )
+
+
 def get_settings(*, refresh: bool = False) -> Settings:
-    """Единый объект настроек. Устройства разрешаются при первом вызове."""
+    """Единый объект настроек. Устройства — из DeviceManager (системный дефолт)."""
     global _settings
     if _settings is None or refresh:
         config = load_config()
-        devices = resolve_audio_devices(config.audio)
+        try:
+            devices = _devices_from_manager(config)
+        except Exception as exc:  # noqa: BLE001 - headless/тесты: имена из config
+            logger.warning(
+                "аудио: DeviceManager недоступен ({}: {}), беру имена из config",
+                type(exc).__name__,
+                exc,
+            )
+            devices = resolve_audio_devices(config.audio)
         logger.info(
             "Конфиг загружен: вход [{idx_in}] {name_in}; выход [{idx_out}] {name_out}; "
             "{sr} Гц, блок {block} мс",

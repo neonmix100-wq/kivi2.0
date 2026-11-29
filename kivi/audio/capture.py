@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 import numpy as np
 import sounddevice as sd
 
 from kivi.config import AudioConfig
-from kivi.audio.echo import EchoSuppressor
+from kivi.audio.devices import DeviceManager, get_device_manager
+from kivi.audio.echo import EchoSuppressor, reset_playback_ref
 from kivi.log import logger
 
 __all__ = ["AudioCapture", "CaptureError"]
@@ -28,12 +30,24 @@ class AudioCapture:
     """Поток WASAPI -> кольцевой буфер (1 с) -> блоки для VAD и pre-roll для рекордера."""
 
     def __init__(
-        self, audio: AudioConfig, device_index: int, *, ring_seconds: float = 1.0
+        self,
+        audio: AudioConfig,
+        device_index: int | None = None,
+        *,
+        manager: DeviceManager | None = None,
+        ring_seconds: float = 1.0,
     ) -> None:
-        self.samplerate = int(audio.capture_samplerate)
+        self._audio = audio
+        self.manager = manager or get_device_manager()
+        current = self._resolve_device(device_index)
+        self.device_index = int(current["id"])
+        self.device_name = str(current.get("name") or "")
+        # Частота — НАТИВНАЯ для устройства (WASAPI shared не даст 16000).
+        self.samplerate = int(current.get("sr") or audio.capture_samplerate)
+        if self.samplerate <= 0:
+            self.samplerate = int(audio.capture_samplerate)
         self.channels = int(audio.channels)
-        self.block_frames = int(audio.block_frames)
-        self.device_index = int(device_index)
+        self.block_frames = int(round(self.samplerate * audio.block_ms / 1000))
         self.ring_seconds = float(ring_seconds)
         self.input_gain = float(audio.input_gain)
         echo_config = getattr(audio, "echo", None)
@@ -43,7 +57,7 @@ class AudioCapture:
             else None
         )
 
-        self._capacity = int(self.samplerate * self.ring_seconds)  # 48000 сэмплов = 1 с
+        self._capacity = int(self.samplerate * self.ring_seconds)
         self._buffer = np.zeros(self._capacity, dtype=np.int16)
         self._write_pos = 0
         self._read_pos = 0
@@ -53,6 +67,7 @@ class AudioCapture:
         self._data_ready = threading.Condition(self._lock)
         self._stream: sd.InputStream | None = None
         self._running = threading.Event()
+        self.on_device_changed: Any = None  # callable(kind, index, name, reason)
 
         self._read_total = 0  # сколько сэмплов уже выдано читателю
         self._written_total = 0  # сколько сэмплов записано в кольцо (для истории)
@@ -60,6 +75,104 @@ class AudioCapture:
         self._overflows = 0  # сэмплы, затрёртые поверх непрочитанных
         self._xruns = 0  # статусы PortAudio (переполнения драйвера)
         self.last_status: str = ""
+        self.manager.subscribe(self._on_manager_event)
+
+    def _resolve_device(self, device_index: int | None) -> dict[str, Any]:
+        """Текущий вход менеджера или конкретный индекс (валидируем по списку)."""
+        if device_index is None:
+            return self.manager.current("input")
+        found = self.manager.by_id("input", int(device_index))
+        if found is not None:
+            return found
+        current = self.manager.current("input")
+        logger.warning(
+            "аудио: вход [{}] не найден — открываю текущий [{}] {}",
+            device_index,
+            current.get("id"),
+            current.get("name"),
+        )
+        return current
+
+    def _on_manager_event(self, payload: dict[str, Any]) -> None:
+        """Событие менеджера: сменился вход -> переоткрыть поток."""
+        if str(payload.get("kind") or "") != "input":
+            return
+        device_id = payload.get("id")
+        if device_id is not None and int(device_id) == self.device_index:
+            return
+        try:
+            self.reopen(reason=str(payload.get("reason") or "system"))
+        except Exception as exc:  # noqa: BLE001 - звук не должен падать от события
+            logger.warning("аудио: переоткрытие входа не удалось: {}", exc)
+
+    def _new_stream_state(self) -> None:
+        """Новый native-буфер и эхо под текущую частоту микрофона."""
+        self._capacity = int(self.samplerate * self.ring_seconds)
+        self._buffer = np.zeros(self._capacity, dtype=np.int16)
+        self._write_pos = self._read_pos = self._filled = 0
+        self._read_total = self._written_total = 0
+        echo_config = getattr(self._audio, "echo", None)
+        reset_playback_ref()
+        self.echo = (
+            EchoSuppressor.from_config(echo_config, self.samplerate)
+            if echo_config is not None
+            else None
+        )
+
+    def reopen(self, *, device_index: int | None = None, reason: str = "system") -> None:
+        """Переоткрыть вход: старый поток закрыт, VAD сбрасывает loop-колбэк."""
+        current = self._resolve_device(device_index)
+        was_running = self._running.is_set()
+        self._close_stream(join_ms=300)
+        self.device_index = int(current["id"])
+        self.device_name = str(current.get("name") or "")
+        self.samplerate = int(current.get("sr") or self._audio.capture_samplerate)
+        if self.samplerate <= 0:
+            self.samplerate = int(self._audio.capture_samplerate)
+        self.block_frames = int(round(self.samplerate * self._audio.block_ms / 1000))
+        with self._lock:
+            self._new_stream_state()
+        if was_running:
+            self.start()
+        logger.info(
+            "аудио: вход сменился на [{}] {} ({}, {} Гц)",
+            self.device_index,
+            self.device_name,
+            reason,
+            self.samplerate,
+        )
+        if callable(self.on_device_changed):
+            try:
+                self.on_device_changed("input", self.device_index, self.device_name, reason)
+            except Exception as exc:  # noqa: BLE001 - колбэк не должен ломать звук
+                logger.warning("аудио: on_device_changed упал: {}", exc)
+
+    def _close_stream(self, *, join_ms: int = 300) -> None:
+        """Остановить и закрыть поток; ждём закрытия не дольше join_ms."""
+        stream, self._stream = self._stream, None
+        self._running.clear()
+        with self._data_ready:
+            self._data_ready.notify_all()
+        if stream is None:
+            return
+        finished = threading.Event()
+
+        def close() -> None:
+            try:
+                stream.stop()
+            except Exception:  # noqa: BLE001 - поток мог уже закрыться
+                pass
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            finished.set()
+
+        thread = threading.Thread(target=close, name="kivi-capture-close", daemon=True)
+        thread.start()
+        thread.join(timeout=max(0.05, join_ms / 1000.0))
+        if not finished.is_set():
+            logger.warning("аудио: старый вход не закрылся за {} мс — продолжаю", join_ms)
 
     # --- callback PortAudio (аудио-поток) ---
 
@@ -171,26 +284,20 @@ class AudioCapture:
         )
 
     def stop(self) -> None:
-        """Остановить и закрыть поток."""
-        stream, self._stream = self._stream, None
-        self._running.clear()
-        with self._data_ready:
-            self._data_ready.notify_all()
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception:  # noqa: BLE001 - поток мог уже закрыться
-                pass
-            try:
-                stream.close()
-            except Exception:  # noqa: BLE001
-                pass
+        """Остановить и закрыть поток, отписаться от менеджера."""
+        try:
+            self.manager.unsubscribe(self._on_manager_event)
+        except Exception:  # noqa: BLE001 - менеджер мог быть заменён
+            pass
+        self._close_stream(join_ms=300)
         # Отпускаем numpy-буферы, чтобы не тянуть память при выходе процесса.
         import gc
 
         gc.collect()
         logger.debug(
-            "Захват остановлен: xruns={}, потеряно_блоков={}, переполнений={}",
+            "Захват остановлен: device=[{}] {}, xruns={}, потеряно_блоков={}, переполнений={}",
+            self.device_index,
+            self.device_name,
             self._xruns,
             self._dropped,
             self._overflows,

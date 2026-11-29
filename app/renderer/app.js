@@ -48,6 +48,10 @@ const ui = {
   chatState: $('#chat-state'),
   chatTextSpeaks: $('#chat-text-speaks'),
   settingsTextSpeaks: $('#settings-text-speaks'),
+  selInput: $('#sel-input'),
+  selOutput: $('#sel-output'),
+  devicesState: $('#devices-state'),
+  devicesRefresh: $('#btn-devices-refresh'),
   testsList: $('#tests-list'),
   testsState: $('#tests-state'),
   testsCaption: $('#tests-title'),
@@ -160,6 +164,108 @@ function setTextSpeaksControls(value) {
   if (ui.settingsTextSpeaks) ui.settingsTextSpeaks.checked = Boolean(value);
 }
 
+const DEVICE_LABELS = { input: 'Микрофон', output: 'Вывод' };
+
+function deviceModeText(mode, reason) {
+  if (reason === 'unplug') return 'отключено';
+  return mode === 'manual' ? 'вручную' : 'система';
+}
+
+function fillDeviceSelect(select, devices, current) {
+  if (!select) return;
+  const chosen = current || {};
+  select.replaceChildren();
+  const auto = document.createElement('option');
+  auto.value = '__system__';
+  auto.textContent = 'Как в системе (авто)';
+  auto.selected = chosen.mode !== 'manual';
+  select.append(auto);
+  let manualFound = false;
+  (devices || []).forEach((device) => {
+    const option = document.createElement('option');
+    option.value = String(device.name || '');
+    option.textContent = `${device.name}${device.is_default ? ' (система)' : ''}`;
+    if (chosen.mode === 'manual' && String(device.name) === String(chosen.name)) {
+      option.selected = true;
+      manualFound = true;
+    }
+    select.append(option);
+  });
+  if (chosen.mode === 'manual' && !manualFound && chosen.name) {
+    const option = document.createElement('option');
+    option.value = String(chosen.name);
+    option.textContent = `${chosen.name} (нет в списке)`;
+    option.selected = true;
+    select.append(option);
+  }
+}
+
+function renderDevices(reply) {
+  if (!reply || !reply.ok) {
+    if (ui.devicesState) ui.devicesState.textContent = 'Не удалось получить устройства.';
+    return;
+  }
+  const current = reply.current || {};
+  fillDeviceSelect(ui.selInput, reply.inputs, current.input);
+  fillDeviceSelect(ui.selOutput, reply.outputs, current.output);
+  if (ui.devicesState) {
+    const inp = current.input || {};
+    const out = current.output || {};
+    ui.devicesState.textContent =
+      `Микрофон: ${inp.name || '—'} (${deviceModeText(inp.mode)}), ` +
+      `вывод: ${out.name || '—'} (${deviceModeText(out.mode)}). ` +
+      `Устройств: ${(reply.inputs || []).length} вход / ${(reply.outputs || []).length} выход.`;
+  }
+}
+
+function loadDevices(attempt = 0) {
+  if (!ui.selInput && !ui.selOutput) return;
+  request('get_devices')
+    .then(renderDevices)
+    .catch((error) => {
+      const text = String(error && error.message ? error.message : error);
+      if (attempt < 3 && text.includes('запрос уже идёт')) {
+        setTimeout(() => loadDevices(attempt + 1), 300);
+        return;
+      }
+      if (ui.devicesState) ui.devicesState.textContent = `нет связи: ${text}`;
+    });
+}
+
+function onDeviceChange(kind, select) {
+  if (!select) return;
+  const value = String(select.value || '');
+  const mode = value === '__system__' ? 'system' : 'manual';
+  const deviceName = mode === 'manual' ? value : '';
+  request('set_audio_device', { kind, mode, device_name: deviceName }, 8000)
+    .then((reply) => {
+      if (!reply || !reply.ok) {
+        showToast(`не удалось: ${(reply && reply.error) || 'ошибка'}`);
+        loadDevices();
+        return;
+      }
+      const device = reply.device || {};
+      showToast(
+        `${DEVICE_LABELS[kind] || kind} переключён: ${device.name || '—'} ` +
+          `(${deviceModeText(device.mode)})`
+      );
+      loadDevices();
+    })
+    .catch((error) => showToast(`не удалось: ${error.message || error}`));
+}
+
+function initDevices() {
+  if (ui.selInput) {
+    ui.selInput.addEventListener('change', () => onDeviceChange('input', ui.selInput));
+  }
+  if (ui.selOutput) {
+    ui.selOutput.addEventListener('change', () => onDeviceChange('output', ui.selOutput));
+  }
+  if (ui.devicesRefresh) {
+    ui.devicesRefresh.addEventListener('click', loadDevices);
+  }
+}
+
 function handleMessage(message) {
   if (!message || typeof message !== 'object') return;
   if (!message.event && 'ok' in message) {
@@ -190,6 +296,20 @@ function handleMessage(message) {
         setChatState(`маршрут: ${message.route || 'chat'}`);
       }
       noteEvent(`turn: ${message.role} · ${message.source || ''}`);
+      break;
+    case 'audio_device_changed': {
+      const label = DEVICE_LABELS[message.kind] || 'Звук';
+      showToast(
+        `${label} переключён: ${message.name || '—'} ` +
+          `(${deviceModeText(message.mode, message.reason)})`
+      );
+      noteEvent(`аудио: ${message.kind} · ${message.name} · ${message.reason}`);
+      loadDevices();
+      break;
+    }
+    case 'devices_changed':
+      noteEvent('аудио: список устройств изменился');
+      loadDevices();
       break;
     case 'test_line':
       onTestLine(message);
@@ -969,7 +1089,11 @@ function initNav() {
       if (page === 'memory') loadMemory(memoryKind);
       if (page === 'skills') loadSkills();
       if (page === 'gaps') loadGaps();
-      if (page === 'settings') loadTests();
+      if (page === 'settings') {
+        // Сначала устройства (один pending-запрос в socket), тесты — следом.
+        loadDevices();
+        setTimeout(loadTests, 600);
+      }
     });
   });
   const refresh = $('#btn-refresh-logs');
@@ -1065,6 +1189,7 @@ function init() {
   initWindowControls();
   initVolume();
   initTextSpeaks();
+  initDevices();
   initScreenLook();
   initMemory();
   initSkills();

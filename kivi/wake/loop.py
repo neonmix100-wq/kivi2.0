@@ -235,10 +235,14 @@ class WakeLoop:
 
         self.settings = settings if settings is not None else get_settings()
         audio = self.settings.audio
-        devices = self.settings.devices
-        self.capture = capture or AudioCapture(audio, devices.input_index)
+        self.capture = capture or AudioCapture(audio)
         self.vad = vad or VAD(audio)
         self.recorder = recorder or Recorder(audio)
+        if isinstance(self.capture, AudioCapture):
+            # VAD/Recorder работают с native-частотой микрофона (44100/48000).
+            self.vad.set_input_samplerate(self.capture.samplerate)
+            self.recorder.set_input_samplerate(self.capture.samplerate)
+            self.capture.on_device_changed = self._on_capture_device_changed
         self.router = router
         self.speak_fn = speak_fn or _default_speak
         # Ответы скиллов кэшируются по тексту (без лимита длины).
@@ -359,8 +363,8 @@ class WakeLoop:
 
         logger.info(
             "WakeLoop готов: вход [{}] {}, окно {:.0f} c, cooldown {:.1f} c, память: {}",
-            devices.input_index,
-            devices.input_name,
+            getattr(self.capture, "device_index", self.settings.devices.input_index),
+            getattr(self.capture, "device_name", self.settings.devices.input_name),
             self.silence_s,
             self.cooldown_s,
             "вкл" if self.memory_enabled else "выкл",
@@ -438,6 +442,23 @@ class WakeLoop:
             api.broadcast_status(**self.status_snapshot())
         except Exception as exc:  # noqa: BLE001 - API не должен ронять цикл
             wake_log.debug("api: status не отправлен: {}", exc)
+
+    def _on_capture_device_changed(
+        self, kind: str, device_index: int, device_name: str, reason: str
+    ) -> None:
+        """Вход переоткрыт: VAD/Recorder — на новую native-частоту, состояние сброшено."""
+        try:
+            samplerate = int(getattr(self.capture, "samplerate", 0) or 0)
+            if samplerate > 0:
+                self.vad.set_input_samplerate(samplerate)
+                self.recorder.set_input_samplerate(samplerate)
+            self.vad.reset()
+            self.recorder.cancel()
+        except Exception as exc:  # noqa: BLE001 - звук важнее лога
+            wake_log.warning("аудио: сброс VAD/Recorder после смены входа: {}", exc)
+        wake_log.info(
+            "аудио: вход сменился на [{}] {} ({})", device_index, device_name, reason
+        )
 
     def run(
         self,

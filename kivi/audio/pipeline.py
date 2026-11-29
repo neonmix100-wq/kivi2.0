@@ -36,12 +36,14 @@ class VoicePipeline:
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         audio = self.settings.audio
-        devices = self.settings.devices
 
         self.pre_roll_ms = float(audio.pre_roll_ms)
-        self.capture = AudioCapture(audio, devices.input_index)
+        self.capture = AudioCapture(audio)
         self.vad = VAD(audio)
         self.recorder = Recorder(audio)
+        self.vad.set_input_samplerate(self.capture.samplerate)
+        self.recorder.set_input_samplerate(self.capture.samplerate)
+        self.capture.on_device_changed = self._on_input_changed
 
         self.on_event = on_event
         self.on_utterance = on_utterance
@@ -50,6 +52,21 @@ class VoicePipeline:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
+
+    def _on_input_changed(
+        self, kind: str, device_index: int, device_name: str, reason: str
+    ) -> None:
+        """Вход переоткрыт: VAD/Recorder — на native-частоту, состояние сброшено."""
+        try:
+            self.vad.set_input_samplerate(self.capture.samplerate)
+            self.recorder.set_input_samplerate(self.capture.samplerate)
+            self.vad.reset()
+            self.recorder.cancel()
+        except Exception as exc:  # noqa: BLE001 - звук важнее лога
+            logger.warning("аудио: сброс VAD/Recorder после смены входа: {}", exc)
+        logger.info(
+            "аудио: вход сменился на [{}] {} ({})", device_index, device_name, reason
+        )
 
     # --- управление ---
 

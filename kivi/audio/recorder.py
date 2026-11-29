@@ -69,6 +69,20 @@ class Recorder:
         self._end_t = 0.0
         self._buffer_start_t = 0.0
 
+    def set_input_samplerate(self, samplerate: int) -> None:
+        """Сменить частоту микрофона; недописанная фраза отбрасывается."""
+        value = int(samplerate or 0)
+        if value <= 0 or value == self.input_samplerate:
+            return
+        self.input_samplerate = value
+        self._active = False
+        self._chunks = []
+        logger.info(
+            "Recorder: вход {} Гц -> выход {} Гц",
+            self.input_samplerate,
+            self.output_samplerate,
+        )
+
     @property
     def is_recording(self) -> bool:
         return self._active

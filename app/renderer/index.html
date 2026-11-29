@@ -128,6 +128,21 @@
               Озвучивать текстовые ответы</label>
           </article>
 
+          <article class="panel" id="audio-devices">
+            <div class="panel-head">
+              <div>
+                <h2>Звук</h2>
+                <p class="muted">Ручной выбор действует до смены устройства в Windows.</p>
+              </div>
+              <button class="ghost-btn" id="btn-devices-refresh">Обновить список</button>
+            </div>
+            <div class="audio-device-grid">
+              <label>Микрофон<select id="sel-input"></select></label>
+              <label>Вывод<select id="sel-output"></select></label>
+            </div>
+            <div class="muted" id="devices-state"></div>
+          </article>
+
           <div class="card settings-card" id="theme-editor">
             <h3>Оформление</h3>
             <div class="theme-presets">

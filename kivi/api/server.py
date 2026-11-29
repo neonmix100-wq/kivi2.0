@@ -221,6 +221,7 @@ class ApiServer:
         if self.is_running:
             return self
         self._install_log_sink()
+        self._wire_device_events()
         self._ready.clear()
         self._thread = threading.Thread(
             target=self._run, name="kivi-api", daemon=True
@@ -399,6 +400,65 @@ class ApiServer:
             "window_open": bool(data.get("window_open")),
             "text_speaks": bool(get_text_speaks()),
         }
+
+    def devices_payload(self) -> dict[str, Any]:
+        """Список устройств и текущий выбор для UI/внешних клиентов."""
+        from kivi.audio.devices import get_device_manager
+
+        manager = get_device_manager()
+        devices = manager.enumerate()
+        current = {
+            "input": manager.current("input"),
+            "output": manager.current("output"),
+        }
+        return {
+            "ok": True,
+            "inputs": devices["inputs"],
+            "outputs": devices["outputs"],
+            "current": current,
+        }
+
+    def set_audio_device(self, kind: str, mode: str, device_name: str = "") -> dict[str, Any]:
+        """Переключить устройство (system|manual); ошибка -> ok=False."""
+        from kivi.audio.devices import get_device_manager
+
+        manager = get_device_manager()
+        try:
+            device = manager.set(kind, mode, device_name)
+        except (ValueError, RuntimeError) as exc:
+            logger.warning("api: set_audio_device {}: {}", kind, exc)
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "kind": str(kind).lower(),
+            "device": device,
+            "current": {
+                "input": manager.current("input"),
+                "output": manager.current("output"),
+            },
+        }
+
+    def _wire_device_events(self) -> None:
+        """Подписать UI на audio_device_changed / devices_changed (один раз)."""
+        if getattr(self, "_devices_wired", False):
+            return
+        try:
+            from kivi.audio.devices import get_device_manager
+
+            manager = get_device_manager()
+            manager.subscribe(
+                lambda payload: self.broadcast(
+                    {"event": "audio_device_changed", **payload}
+                )
+            )
+            manager.subscribe_devices(
+                lambda payload: self.broadcast(
+                    {"event": "devices_changed", **payload}
+                )
+            )
+            self._devices_wired = True
+        except Exception as exc:  # noqa: BLE001 - API не должен падать без аудио
+            logger.warning("api: события устройств не подключены: {}", exc)
 
     def broadcast_status(self, **fields: Any) -> bool:
         payload = self.status()
@@ -902,6 +962,17 @@ class ApiServer:
             flag = self.set_text_speaks(message.get("v"))
             self.broadcast_status(text_speaks=flag)
             await self._reply(websocket, {"ok": True, "text_speaks": flag})
+        elif command == "get_devices":
+            result = await asyncio.to_thread(self.devices_payload)
+            await self._reply(websocket, result)
+        elif command == "set_audio_device":
+            result = await asyncio.to_thread(
+                self.set_audio_device,
+                str(message.get("kind") or ""),
+                str(message.get("mode") or ""),
+                str(message.get("device_name") or ""),
+            )
+            await self._reply(websocket, result)
         elif command == "get_gaps":
             try:
                 limit = int(message.get("limit") or 10)

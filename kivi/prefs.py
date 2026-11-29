@@ -16,15 +16,19 @@ from kivi.config import DATA_DIR
 from kivi.log import logger
 
 __all__ = [
+    "AUDIO_INPUT_KEY",
+    "AUDIO_OUTPUT_KEY",
     "DEFAULT_PREFS",
     "DEFAULT_TTS_VOLUME",
     "PREFS_PATH",
     "TEXT_SPEAKS_KEY",
     "clamp_volume",
+    "get_audio_pref",
     "get_text_speaks",
     "get_tts_volume",
     "load_prefs",
     "reload_prefs",
+    "set_audio_pref",
     "set_text_speaks",
     "set_tts_volume",
 ]
@@ -32,6 +36,9 @@ __all__ = [
 PREFS_PATH = DATA_DIR / "prefs.json"
 DEFAULT_TTS_VOLUME = 0.8
 TEXT_SPEAKS_KEY = "text_speaks"
+AUDIO_INPUT_KEY = "audio_input"
+AUDIO_OUTPUT_KEY = "audio_output"
+AUDIO_KINDS = ("input", "output")
 DEFAULT_PREFS: dict[str, Any] = {"tts_volume": DEFAULT_TTS_VOLUME}
 
 _LOCK = threading.RLock()
@@ -100,6 +107,59 @@ def set_tts_volume(value: Any) -> float:
         _loaded_mtime = _mtime()
     logger.info("настройки: tts_volume = {:.2f}", volume)
     return volume
+
+
+def _save(data: dict[str, Any]) -> None:
+    """Атомарно записать prefs.json и обновить кэш."""
+    global _cache, _loaded_mtime
+    path = Path(PREFS_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+    _cache = dict(data)
+    _loaded_mtime = _mtime()
+
+
+def get_audio_pref(kind: str) -> dict[str, str]:
+    """Сохранённый выбор устройства: {mode: system|manual, device_name}."""
+    key = AUDIO_INPUT_KEY if str(kind).lower() == "input" else AUDIO_OUTPUT_KEY
+    value = load_prefs().get(key)
+    result = {"mode": "system", "device_name": ""}
+    if isinstance(value, dict):
+        mode = str(value.get("mode") or "system").strip().lower()
+        result["mode"] = mode if mode in ("system", "manual") else "system"
+        result["device_name"] = " ".join(str(value.get("device_name") or "").split())
+    elif isinstance(value, str):
+        # Старый формат: просто имя устройства = ручной пин.
+        name = " ".join(value.split())
+        if name:
+            result = {"mode": "manual", "device_name": name}
+    return result
+
+
+def set_audio_pref(kind: str, mode: str, device_name: str = "") -> dict[str, str]:
+    """Сохранить выбор устройства (mode=system|manual) и вернуть его."""
+    key = AUDIO_INPUT_KEY if str(kind).lower() == "input" else AUDIO_OUTPUT_KEY
+    chosen = str(mode or "system").strip().lower()
+    if chosen not in ("system", "manual"):
+        raise ValueError(f"prefs: неизвестный режим устройства {mode!r}")
+    name = " ".join(str(device_name or "").split())
+    if chosen == "system":
+        name = ""
+    payload = {"mode": chosen, "device_name": name}
+    with _LOCK:
+        data = dict(DEFAULT_PREFS)
+        data.update(_read_file())
+        data[key] = payload
+        _save(data)
+    logger.info(
+        "настройки: {} = {} ({})",
+        "audio_input" if key == AUDIO_INPUT_KEY else "audio_output",
+        payload["mode"],
+        payload["device_name"] or "системный",
+    )
+    return dict(payload)
 
 
 def config_text_speaks_default() -> bool:
