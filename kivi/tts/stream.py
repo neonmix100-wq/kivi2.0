@@ -469,6 +469,22 @@ class SentenceSpeaker:
                             item.pcm.size / self._output_sr,
                             at,
                         )
+                except Exception as exc:  # noqa: BLE001 - выход мог исчезнуть
+                    logger.warning(
+                        "озвучка: воспроизведение прервано на [{}] {}: {}: {}",
+                        self._device_index,
+                        self._device_name,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._stopping.set()  # остаток реплики не пишем в мёртвый поток
+                    if self._stream is not None:
+                        try:
+                            self._stream.stop()
+                            self._stream.close()
+                        except Exception:  # noqa: BLE001 - поток уже мог умереть
+                            pass
+                        self._stream = None
                 finally:
                     if item.done is not None:
                         item.done.set()

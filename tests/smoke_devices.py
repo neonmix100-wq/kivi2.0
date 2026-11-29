@@ -18,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import kivi.audio.capture as capture_module
+import kivi.audio.capture_hub as capture_hub_module
 import kivi.audio.devices as devices_module
 import kivi.audio.output as output_module
 import kivi.config as config_module
@@ -122,13 +123,13 @@ def main() -> int:
     fake = FakeSD(items, default=(0, 1))
     originals = (
         devices_module.sd,
-        capture_module.sd,
+        capture_hub_module.sd,
         output_module.sd,
         prefs_module.PREFS_PATH,
         config_module._settings,
     )
     devices_module.sd = fake
-    capture_module.sd = fake
+    capture_hub_module.sd = fake
     output_module.sd = fake
     prefs_module.PREFS_PATH = prefs_file
     prefs_module.load_prefs(force=True)
@@ -358,7 +359,7 @@ def main() -> int:
 
     manager.stop()
     devices_module.sd = originals[0]
-    capture_module.sd = originals[1]
+    capture_hub_module.sd = originals[1]
     output_module.sd = originals[2]
     prefs_module.PREFS_PATH = originals[3]
     devices_module.windows_default_name = original_default_name

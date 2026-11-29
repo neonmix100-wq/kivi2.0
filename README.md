@@ -172,7 +172,8 @@ fallback_local_and_warn`.
 | `kivi/runtime.py` | TCP-lock `127.0.0.1:47613`, signals, cleanup |
 | `kivi/audio/devices.py` | DeviceManager: WASAPI-список, live-дефолт, ручной пин, watcher hotplug |
 | `kivi/audio/windows_default.py` | Live-дефолт Windows через COM IMMDeviceEnumerator (ctypes) |
-| `kivi/audio/capture.py` | WASAPI native sr, кольцевой буфер, ресемплинг soxr |
+| `kivi/audio/capture.py` | Фасад захвата: `AudioCapture = CaptureHub` |
+| `kivi/audio/capture_hub.py` | CaptureHub: единственный владелец InputStream, очередь кадров, hot-swap pause/ack |
 | `kivi/audio/vad.py` | Silero VAD на CPU, границы речи |
 | `kivi/audio/recorder.py` | Сбор utterance и pre-roll |
 | `kivi/audio/output.py` | Выбор выхода по имени/default, playback lock |
@@ -410,6 +411,12 @@ timeout 300 с.
   `IMMDeviceEnumerator` (ctypes), ручной пин в Настройках, watcher hotplug (2 с),
   события `audio_device_changed`/`devices_changed`; вход переоткрывается без
   перезапуска, смена дефолта в Windows сбрасывает пин.
+- [x] **Безопасный hot-swap:** CaptureHub — единственный владелец InputStream;
+  callback только кладёт кадры в очередь (drop-oldest), consumer читает
+  `hub.frames`; смена устройства идёт через pause → ack → stop → close → open,
+  generation отбрасывает старые кадры. Смена выхода не убивает текущий play,
+  ошибки вывода логируются и не роняют ядро. Тесты `smoke_hotswap`,
+  `smoke_device_stress`.
 - [x] **Скиллы:** `time_date`, `file_search`, `files`, `assistant_volume`, `recall`,
   `remember`, `reminders`, `tasks_list`, `listen_control`, `memory_manage`,
   `capabilities`.

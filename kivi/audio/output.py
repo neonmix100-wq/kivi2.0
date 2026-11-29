@@ -28,6 +28,37 @@ _OUTPUT_LOCK = threading.Lock()
 _OUTPUT_CACHE: tuple[float, tuple[int, str, int]] | None = None
 _OUTPUT_LAST: tuple[int, str, int] | None = None
 _PLAY_LOCK = threading.Lock()
+_FOLLOW_LOCK = threading.Lock()
+_FOLLOW_WIRED = False
+
+
+def invalidate_output_cache() -> None:
+    """Сбросить кэш выхода (смена дефолта/ручной выбор в Настройках)."""
+    global _OUTPUT_CACHE
+    with _OUTPUT_LOCK:
+        _OUTPUT_CACHE = None
+
+
+def _wire_output_follow() -> None:
+    """Подписаться на события менеджера: смена выхода чистит кэш."""
+    global _FOLLOW_WIRED
+    with _FOLLOW_LOCK:
+        if _FOLLOW_WIRED:
+            return
+        try:
+            from kivi.audio.devices import get_device_manager
+
+            manager = get_device_manager()
+            manager.subscribe(
+                lambda payload: (
+                    invalidate_output_cache()
+                    if str(payload.get("kind") or "") == "output"
+                    else None
+                )
+            )
+            _FOLLOW_WIRED = True
+        except Exception as exc:  # noqa: BLE001 - без менеджера живём как раньше
+            logger.debug("аудио: подписка на смену выхода не удалась: {}", exc)
 
 
 def _norm(text: object) -> str:
@@ -151,6 +182,7 @@ def _manager_output() -> tuple[int, str, int, str]:
 def resolve_output_device(*, force: bool = False) -> tuple[int, str, int]:
     """(index, name, samplerate) выхода из DeviceManager (кэш 2 с)."""
     global _OUTPUT_CACHE, _OUTPUT_LAST
+    _wire_output_follow()
     now = time.monotonic()
     with _OUTPUT_LOCK:
         if not force and _OUTPUT_CACHE is not None and now - _OUTPUT_CACHE[0] < OUTPUT_CACHE_S:
@@ -299,6 +331,14 @@ def play_file(
                 if channels > 1:
                     frames = np.repeat(frames, channels, axis=1)
                 stream.write(frames)
+        except Exception as exc:  # noqa: BLE001 - устройство могло исчезнуть
+            logger.warning(
+                "аудио: воспроизведение прервано на [{}] {}: {}: {}",
+                index,
+                name,
+                type(exc).__name__,
+                exc,
+            )
         finally:
             try:
                 stream.stop()

@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 from loguru import logger
 
 from kivi.audio.capture import AudioCapture
@@ -466,7 +468,7 @@ class WakeLoop:
         stop_event: threading.Event | None = None,
         max_seconds: float | None = None,
     ) -> None:
-        """Блокирующий цикл прослушки."""
+        """Блокирующий цикл прослушки: читает ТОЛЬКО очередь CaptureHub.frames."""
         samplerate = self.capture.samplerate
         warmup_samples = int(WARMUP_SECONDS * samplerate)
         samples_read = 0
@@ -475,6 +477,7 @@ class WakeLoop:
 
         self.capture.start()
         self.vad.reset()
+        active_generation = getattr(self.capture, "generation", None)
         wake_log.info(
             "прослушка начата ({} Гц, блок {} сэмплов)",
             samplerate,
@@ -482,22 +485,54 @@ class WakeLoop:
         )
         self._start_reflect_scheduler()
 
-        try:
-            while not self._stop.is_set():
-                if stop_event is not None and stop_event.is_set():
-                    break
-                if max_seconds is not None and time.monotonic() - started_at >= max_seconds:
-                    break
+        def should_stop() -> bool:
+            if self._stop.is_set():
+                return True
+            if stop_event is not None and stop_event.is_set():
+                return True
+            if max_seconds is not None and time.monotonic() - started_at >= max_seconds:
+                return True
+            return False
 
-                block = self.capture.read_block(timeout=0.5)
+        try:
+            while not should_stop():
+                if self._capture_paused():
+                    self._ack_capture_pause()
+                    while self._capture_paused() and not should_stop():
+                        time.sleep(0.01)
+                    self._resume_capture()
+                    samplerate = self.capture.samplerate
+                    warmup_samples = int(WARMUP_SECONDS * samplerate)
+                    samples_read = 0
+                    clock_set = False
+                    active_generation = getattr(self.capture, "generation", None)
+                    continue
+
+                generation, block = self._capture_next(0.2)
+                current_generation = getattr(self.capture, "generation", generation)
+                if (
+                    active_generation is not None
+                    and current_generation is not None
+                    and current_generation != active_generation
+                ):
+                    # Паузу не увидели (consumer был занят) — всё равно начинаем чисто.
+                    self._reset_audio_state()
+                    samplerate = self.capture.samplerate
+                    warmup_samples = int(WARMUP_SECONDS * samplerate)
+                    samples_read = 0
+                    clock_set = False
+                    active_generation = current_generation
+                    wake_log.info("прослушка: устройство сменилось — состояние сброшено")
+                    continue
                 if block is None:
                     if not self.capture.is_running:
                         break
                     continue
+                if generation is not None and generation != current_generation:
+                    continue  # кадр старого устройства
 
                 samples_read += block.size
                 if samples_read <= warmup_samples:
-                    # Первые блоки после открытия WASAPI — возможен щелчок драйвера.
                     continue
                 if not clock_set:
                     self.vad.clock_offset = (samples_read - block.size) / samplerate
@@ -530,6 +565,53 @@ class WakeLoop:
             if self.recorder.is_recording:
                 self.recorder.cancel()
             wake_log.info("прослушка остановлена")
+
+    # --- очередь кадров CaptureHub ---
+
+    def _capture_paused(self) -> bool:
+        event = getattr(self.capture, "pause_event", None)
+        return bool(event is not None and event.is_set())
+
+    def _ack_capture_pause(self) -> None:
+        """Consumer подтвердил паузу: сбросить partial utterance и VAD."""
+        flush = getattr(self.capture, "flush_frames", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception as exc:  # noqa: BLE001 - очередь не должна ломать цикл
+                wake_log.debug("прослушка: flush frames: {}", exc)
+        self._reset_audio_state()
+        ack = getattr(self.capture, "ack_event", None)
+        if ack is not None:
+            ack.set()
+        wake_log.info("прослушка: пауза на смену устройства")
+
+    def _reset_audio_state(self) -> None:
+        """Сбросить VAD и незавершённую фразу (смена устройства/пауза)."""
+        try:
+            self.vad.reset()
+            self.recorder.cancel()
+        except Exception as exc:  # noqa: BLE001 - состояние сбрасываем максимально
+            wake_log.warning("прослушка: сброс VAD/Recorder: {}", exc)
+
+    def _resume_capture(self) -> None:
+        ack = getattr(self.capture, "ack_event", None)
+        if ack is not None:
+            ack.clear()
+        wake_log.info("прослушка: продолжаю после смены устройства")
+
+    def _capture_next(
+        self, timeout: float
+    ) -> tuple[int | None, np.ndarray | None]:
+        frames = getattr(self.capture, "frames", None)
+        if frames is None:  # тестовые/старые фейки без очереди
+            return None, self.capture.read_block(timeout=timeout)
+        try:
+            generation, block = frames.get(timeout=timeout)
+        except queue.Empty:
+            return None, None
+        return int(generation), block
+
 
     # --- обработка ---
 
@@ -569,6 +651,13 @@ class WakeLoop:
 
     def _drain(self, max_blocks: int = 32) -> None:
         """Выбросить накопленное аудио, чтобы не разбирать старый звук."""
+        flush = getattr(self.capture, "flush_frames", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception as exc:  # noqa: BLE001 - очередь не должна ломать цикл
+                wake_log.debug("прослушка: flush перед drain: {}", exc)
+            return
         for _ in range(max_blocks):
             if self.capture.read_block(timeout=0.01) is None:
                 return
