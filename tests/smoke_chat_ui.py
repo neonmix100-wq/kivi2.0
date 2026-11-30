@@ -100,7 +100,8 @@ def main() -> int:
     TMP.mkdir(parents=True, exist_ok=True)
     ok = True
     token = uuid.uuid4().hex
-    vault = PROJECT_ROOT / "memory" / f"chat_ui_{token}"
+    vault = TMP / "vaults" / f"chat_ui_{token}"
+    vault.mkdir(parents=True, exist_ok=True)
     session_db = TMP / f"chat_ui_{token}.db"
 
     import kivi.memory.vault as vault_mod
@@ -111,6 +112,12 @@ def main() -> int:
         return Path(path) if path is not None else vault
 
     vault_mod.vault_root = test_root  # type: ignore[assignment]
+    # remember проверяет permissions.filesystem манифеста (memory/), поэтому
+    # в тесте разрешаем SkillContext писать только в изолированный vault.
+    from kivi.skills.broker import SkillContext
+
+    original_memory_root = SkillContext._memory_root
+    SkillContext._memory_root = lambda self: vault  # type: ignore[assignment]
 
     settings = get_settings()
     session = Session(db_path=session_db, idle_reset_s=10_000)
@@ -252,6 +259,7 @@ def main() -> int:
         except Exception:  # noqa: BLE001 - тестовые фейки
             pass
         vault_mod.vault_root = original_root  # type: ignore[assignment]
+        SkillContext._memory_root = original_memory_root  # type: ignore[assignment]
 
     print()
     print("PASS" if ok else "FAIL — скопируй весь вывод и пришли в чат")
