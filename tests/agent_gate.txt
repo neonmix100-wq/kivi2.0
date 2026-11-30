@@ -1,0 +1,16 @@
+# Fast hermetic smoke tests for the self-learning agent gate.
+# One name per line; blank lines and lines starting with # are ignored.
+# Only tests that pass in a clean git archive (no .env, data/, memory/).
+# Live/audio/network/UI suite is still run manually and from the UI runner.
+smoke_agent
+smoke_agent2
+smoke_chat_code
+smoke_chat_codeblock
+smoke_chat_ui
+smoke_conversation_flow
+smoke_cost
+smoke_cost2
+smoke_routine
+smoke_schedule_canon
+smoke_reflect_sched
+smoke_agent_gate

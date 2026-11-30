@@ -7,6 +7,8 @@ OpenCode, test-runner, worktree и audit инъектируются для smoke
 from __future__ import annotations
 
 import json
+import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -748,28 +750,113 @@ class AgentOrchestrator:
         data["ok"] = bool(data.get("ok"))
         return data
 
-    def _default_test_runner(self, root: str | Path, iteration: int) -> dict[str, Any]:
-        """В worktree гоняем smoke-тесты; результат без выхода за песочницу."""
+    def _default_test_runner(
+        self,
+        root: str | Path,
+        iteration: int,
+        *,
+        test_timeout_s: float = 90.0,
+        total_timeout_s: float = 180.0,
+    ) -> dict[str, Any]:
+        """Быстрый герметичный гейт из tests/agent_gate.txt (fail-fast, без self)."""
         root_path = Path(root)
-        tests = sorted(root_path.glob("tests/smoke_*.py"))
-        if not tests:
-            return {"ok": True, "output": "нет smoke-тестов в worktree", "tests": {}}
+        manifest = root_path / "tests" / "agent_gate.txt"
+        try:
+            lines = manifest.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return {
+                "ok": False,
+                "output": f"нет манифеста гейта: {manifest}",
+                "tests": {},
+                "reason": "agent_gate_missing",
+            }
+        names = [
+            line.strip()
+            for line in lines
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if not names:
+            return {
+                "ok": False,
+                "output": f"пустой манифест гейта: {manifest}",
+                "tests": {},
+                "reason": "agent_gate_missing",
+            }
+
+        deadline = time.monotonic() + max(0.0, float(total_timeout_s))
+        per_limit = max(0.0, float(test_timeout_s))
         output: list[str] = []
-        failed = False
-        for path in tests:
-            completed = subprocess.run(
-                [sys.executable, str(path)],
-                cwd=str(root_path),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=240,
-            )
-            output.append(f"=== {path.name} rc={completed.returncode} ===")
-            output.append((completed.stdout or "")[-2500:])
-            if completed.returncode != 0:
-                failed = True
+        results: dict[str, int] = {}
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(root_path) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+        )
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["KIVI_AGENT_GATE"] = "1"
+
+        for name in names:
+            if not re.fullmatch(r"[a-z0-9_]+", name):
+                return {
+                    "ok": False,
+                    "output": "\n".join(output),
+                    "tests": results,
+                    "reason": f"agent_gate_invalid_test:{name}",
+                }
+            path = root_path / "tests" / f"{name}.py"
+            if not path.is_file():
+                return {
+                    "ok": False,
+                    "output": "\n".join(output),
+                    "tests": results,
+                    "reason": f"agent_gate_missing_test:{name}",
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "ok": False,
+                    "output": "\n".join(output),
+                    "tests": results,
+                    "reason": "agent_gate_total_timeout",
+                }
+            per_test = min(per_limit, remaining)
+            started = time.perf_counter()
+            try:
+                completed = subprocess.run(
+                    [sys.executable, str(path)],
+                    cwd=str(root_path),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=per_test,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired:
+                elapsed = time.perf_counter() - started
+                output.append(f"=== {name} rc=timeout {elapsed:.1f}s ===")
+                reason = (
+                    "agent_gate_total_timeout"
+                    if remaining <= per_limit
+                    else f"agent_gate_timeout:{name}"
+                )
+                return {
+                    "ok": False,
+                    "output": "\n".join(output),
+                    "tests": results,
+                    "reason": reason,
+                }
+            elapsed = time.perf_counter() - started
+            rc = int(completed.returncode)
+            results[name] = rc
+            output.append(f"=== {name} rc={rc} {elapsed:.1f}s ===")
+            output.append((completed.stdout or "")[-1500:])
+            if rc != 0:
                 output.append((completed.stderr or "")[-1000:])
-        return {"ok": not failed, "output": "\n".join(output), "tests": {}}
+                return {
+                    "ok": False,
+                    "output": "\n".join(output),
+                    "tests": results,
+                    "reason": f"test_failed:{name}",
+                }
+        return {"ok": True, "output": "\n".join(output), "tests": results, "reason": ""}
 
