@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -97,6 +98,125 @@ CODE_GUARD_INSTRUCTION = (
 )
 _CODE_MARKERS = ("код", "python", "питон", "скрипт", "программ")
 _CODE_ACTIONS = ("дай", "напиши", "покажи", "сгенерируй", "сделай", "составь")
+_AGENT_CREATE_VERBS = ("создай", "сделай", "добавь", "разработай", "собери", "напиши")
+_AGENT_NOUNS = ("скилл", "навык", "умение", "инструмент", "плагин")
+_TOOL_ACTIONS = (
+    "брось",
+    "кинь",
+    "включи",
+    "выключи",
+    "открой",
+    "закрой",
+    "запусти",
+    "установи",
+    "нарисуй",
+    "сфотографируй",
+    "позвони",
+    "отправь",
+    "переключи",
+)
+_PHANTOM_DONE = (
+    "создала",
+    "научилась",
+    "запустила",
+    "открыла",
+    "записала",
+    "напомнила",
+    "отправила",
+    "бросила",
+    "установила",
+    "включила",
+    "выключила",
+    "переключила",
+    "добавила",
+    "удалила",
+    "скачала",
+    "нарисовала",
+    "сфотографировала",
+    "позвонила",
+)
+_PHANTOM_FUTURE = (
+    "брошу",
+    "кину",
+    "открою",
+    "закрою",
+    "запущу",
+    "установлю",
+    "включу",
+    "выключу",
+    "переключу",
+    "отправлю",
+    "запишу",
+    "напомню",
+    "покажу",
+    "создам",
+    "нарисую",
+    "сфотографирую",
+    "позвоню",
+)
+_HONEST_ACTION = (
+    "не умею",
+    "не выполняла",
+    "не могу",
+    "нет навыка",
+    "нет инструмента",
+    "не сделала",
+    "не открывала",
+    "не обещаю",
+)
+PHANTOM_ACTION_REPLY = (
+    "Я не выполняла это действие: у меня нет такого инструмента. "
+    "Могу создать задачу агенту, если скажешь «научись ...»."
+)
+TOOL_ACTION_REPLY = (
+    "Не умею: у меня нет такого инструмента. "
+    "Скажи «научись ...», и я создам задачу агенту."
+)
+
+
+def _agent_request_kind(text: str) -> str:
+    """«научись ...» или создание скилла/навыка/инструмента -> generate."""
+    lowered = str(text or "").replace("ё", "е").lower()
+    if "научись" in lowered:
+        return "generate"
+    for verb in _AGENT_CREATE_VERBS:
+        start = 0
+        while True:
+            pos = lowered.find(verb, start)
+            if pos < 0:
+                break
+            tail = lowered[pos + len(verb) : pos + len(verb) + 80]
+            if any(noun in tail for noun in _AGENT_NOUNS):
+                return "generate"
+            start = pos + len(verb)
+    return ""
+
+
+def _is_tool_action_request(text: str) -> bool:
+    """Узкий список действий, которые нельзя уводить в chat-LLM."""
+    lowered = str(text or "").replace("ё", "е").lower()
+    return any(verb in lowered for verb in _TOOL_ACTIONS)
+
+
+def _guard_phantom_action(text: str) -> str:
+    """Заменить вымышленное действие честным отказом."""
+    raw = str(text or "")
+    lowered = raw.replace("ё", "е").lower()
+    if any(phrase in lowered for phrase in _HONEST_ACTION):
+        return raw
+    for verb in _PHANTOM_DONE:
+        for match in re.finditer(r"(?<!\w)" + re.escape(verb) + r"(?!\w)", lowered):
+            context = lowered[max(0, match.start() - 24) : match.start()]
+            if any(negation in context for negation in ("не ", "нет ", "без ")):
+                continue
+            return PHANTOM_ACTION_REPLY
+    future = (
+        r"(?:^|[.!?]\s+)(?:я\s+)?(?:сейчас|сразу|тут же)\b[^.!?]{0,40}?"
+        r"(?:" + "|".join(re.escape(verb) for verb in _PHANTOM_FUTURE) + r")\b"
+    )
+    if re.search(future, lowered):
+        return PHANTOM_ACTION_REPLY
+    return raw
 
 
 def _is_code_request(command: str) -> bool:
@@ -863,11 +983,14 @@ class WakeLoop:
                 # Если такой ответ уже повторялся 2+ раза, fast отключаем.
                 fast = fastpath.fast_route(text) if not repeat_previous else None
                 fast_kind = str((fast or {}).get("fast") or "")
+                if not repeat_previous and _agent_request_kind(text):
+                    fast_kind = "agent"
                 if fast_kind:
                     fast_reply = self._fast_reply(
                         text, fast_kind, src, speak=bool(speak), started=started
                     )
                     if fast_reply is not None:
+                        route = "agent" if fast_kind == "agent" else "chat"
                         response = fast_reply
                         self._record_answer_count(response)
                         timing.update(self._last_fast_timing or {})
@@ -941,6 +1064,13 @@ class WakeLoop:
                     response = self._answer_action_gap_collect(
                         text, plan, started, speak=bool(speak)
                     )
+                elif route == "chat" and _is_tool_action_request(text):
+                    wake_log.warning(
+                        "guard: действие без навыка -> честный отказ: {!r}", text[:60]
+                    )
+                    response = TOOL_ACTION_REPLY
+                    if speak:
+                        self._say_skill(response)
                 else:
                     response = self._answer_chat_collect(
                         text, plan, started, speak=bool(speak), source=src
@@ -986,6 +1116,8 @@ class WakeLoop:
                         use_facts=False,
                         summary_task_type="strong",
                     )
+                if route == "chat":
+                    response = _guard_phantom_action(response)
                 if facts_ready and response and speak:
                     self._say_skill(response)
                 timing["memory_ms"] = int(self._memory_ms)
@@ -1089,6 +1221,63 @@ class WakeLoop:
             str(response or "")[:80],
         )
 
+    def _agent_start_reply(self, command: str, source: str) -> str | None:
+        """Создать задачу агенту и вернуть честный текст ожидания confirm."""
+        starter = getattr(getattr(self, "api", None), "agent_start", None)
+        if not callable(starter):
+            return (
+                "Не могу создать задачу агенту: API недоступно. "
+                "Ничего не выполнено."
+            )
+        try:
+            result = starter(
+                kind="generate", topic=command, mode="B", source=source
+            )
+        except Exception as exc:  # noqa: BLE001 - API не должен ронять чат
+            return (
+                f"Не смогла создать задачу агенту: {type(exc).__name__}. "
+                "Ничего не выполнено."
+            )
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            error = (
+                result.get("error")
+                if isinstance(result, dict)
+                else "некорректный ответ API"
+            )
+            return (
+                f"Не смогла создать задачу агенту: {error or 'неизвестная ошибка'}. "
+                "Ничего не выполнено."
+            )
+
+        task_id = str(result.get("id") or "?")
+        parts = [f"Создала задачу агенту {task_id}: «{command}»."]
+        if str(result.get("state") or "") == "awaiting_confirm":
+            parts.append("Ждёт подтверждения в панели агента.")
+        parts.append("Пока ничего не выполнено.")
+
+        cost_known = result.get("cost_known")
+        est_rub = result.get("est_rub")
+        if cost_known is False:
+            parts.append("Стоимость OpenCode не сообщает; точная цена неизвестна.")
+        elif (
+            cost_known is True
+            and isinstance(est_rub, (int, float))
+            and not isinstance(est_rub, bool)
+        ):
+            parts.append(f"Оценка стоимости: {float(est_rub):.2f} ₽.")
+        else:
+            parts.append("Стоимость и модель — в панели агента.")
+
+        engine = str(result.get("engine") or "").strip()
+        model = str(result.get("model") or "").strip()
+        if engine and model:
+            parts.append(f"Движок: {engine}, модель: {model}.")
+        elif engine:
+            parts.append(f"Движок: {engine}.")
+        elif model:
+            parts.append(f"Модель: {model}.")
+        return " ".join(parts)
+
     def _fast_reply(
         self,
         command: str,
@@ -1105,22 +1294,34 @@ class WakeLoop:
         В библиотеке только социальные фразы, фактов там нет.
         emit=False — turn-события отправит вызывающий код (без дублей).
         """
-        item = replies.pick(kind)
-        if item is None:
-            wake_log.debug("fast-path: библиотека реплик не готова ({})", kind)
-            return None
-        text, mp3 = item
+        if kind == "agent":
+            text = self._agent_start_reply(command, source)
+            if text is None:
+                text = "Не смогла создать задачу агенту. Ничего не выполнено."
+            route = "agent"
+            mp3 = ""
+        else:
+            item = replies.pick(kind)
+            if item is None:
+                wake_log.debug("fast-path: библиотека реплик не готова ({})", kind)
+                return None
+            text, mp3 = item
+            route = "chat"
         session = self._get_session()
         self.window_until = 0.0
-        session.add("user", command, route="chat", source=source)
-        session.add("assistant", text, route="chat", source=source)
+        session.add("user", command, route=route, source=source)
+        session.add("assistant", text, route=route, source=source)
         if emit:
             # UI получает ответ сразу, озвучка идёт следом.
-            self._emit_turn("user", command, "chat", source, fast=kind)
-            self._emit_turn("kivi", text, "chat", source, fast=kind)
+            self._emit_turn("user", command, route, source, fast=kind)
+            self._emit_turn("kivi", text, route, source, fast=kind)
         first_ms = 0
         if speak:
-            first_ms = self._play_reply(mp3, started=started)
+            if kind == "agent":
+                self._say_skill(text)
+                first_ms = int((time.perf_counter() - started) * 1000.0)
+            else:
+                first_ms = self._play_reply(mp3, started=started)
         if source == "voice":
             self._open_window()
             self._drain()

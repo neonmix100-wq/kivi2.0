@@ -13,4 +13,5 @@ smoke_cost2
 smoke_routine
 smoke_schedule_canon
 smoke_reflect_sched
+smoke_chat_agent
 smoke_agent_gate
