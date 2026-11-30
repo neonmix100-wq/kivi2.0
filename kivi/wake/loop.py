@@ -87,6 +87,39 @@ def _is_correction(command: str) -> bool:
 def _answer_key(text: str) -> str:
     """Нормализованный текст ответа для сравнения с предыдущим."""
     return " ".join(str(text or "").replace("ё", "е").lower().split())
+
+
+CODE_GUARD_FAILURE = "Не смогла сформировать код, уточни задачу."
+CODE_GUARD_INSTRUCTION = (
+    "Ты не выдала код. Сейчас обязательно выдай готовый код в fenced-блоке "
+    "```язык ... ``` внутри обычного ответа. Не открывай и не обещай окон. "
+    "Если код невозможен — честно скажи, что не смогла сформировать код, и уточни задачу."
+)
+_CODE_MARKERS = ("код", "python", "питон", "скрипт", "программ")
+_CODE_ACTIONS = ("дай", "напиши", "покажи", "сгенерируй", "сделай", "составь")
+
+
+def _is_code_request(command: str) -> bool:
+    """Запрос именно кода/скрипта, а не обычная реплика."""
+    text = str(command or "").replace("ё", "е").lower()
+    if not any(marker in text for marker in _CODE_MARKERS):
+        return False
+    if "скрипт" in text:
+        return True
+    return any(action in text for action in _CODE_ACTIONS) or "python" in text
+
+
+def _has_code_fence(text: str) -> bool:
+    """Есть хотя бы один завершённый fenced-блок."""
+    return str(text or "").count("```") >= 2
+
+
+def _normalize_chat_text(text: str) -> str:
+    """Не ломать переводы строк и fence; обычный текст по-прежнему схлопываем."""
+    raw = str(text or "").strip()
+    if "```" in raw:
+        return raw
+    return " ".join(raw.split())
 DIALOG_SILENCE_S = 8.0
 DIALOG_WINDOW_S = DIALOG_SILENCE_S  # устаревшее имя, оставлено для совместимости
 FOLLOWUP_WINDOW_S = DIALOG_SILENCE_S  # устаревшее имя
@@ -967,7 +1000,7 @@ class WakeLoop:
                     exc,
                 )
                 response = ""
-            response = " ".join(str(response or "").split())
+            response = _normalize_chat_text(response)
             if response:
                 session.add("user", text, route=route, source=src)
                 session.add("assistant", response, route=route, source=src)
@@ -1290,6 +1323,14 @@ class WakeLoop:
                 self._speaker = None
 
         full_text = "".join(parts).strip()
+        if _is_code_request(command) and not _has_code_fence(full_text):
+            wake_log.info("chat code-guard: повторный запрос с требованием fenced-блока")
+            retry_messages = messages + [
+                {"role": "system", "content": CODE_GUARD_INSTRUCTION}
+            ]
+            retry = self._chat_retry_text(retry_messages, chat_tokens)
+            full_text = retry if _has_code_fence(retry) else CODE_GUARD_FAILURE
+        full_text = _normalize_chat_text(full_text)
         if full_text:
             # В историю пишем очищенный ответ целиком (без лимита в 40 слов).
             session.add(
@@ -1312,6 +1353,24 @@ class WakeLoop:
         self.state = "IDLE"
         wake_log.info("вернулся в IDLE")
         return full_text
+
+    def _chat_retry_text(
+        self, messages: list[dict[str, str]], max_tokens: int
+    ) -> str:
+        """Один повторный вызов модели для code-guard, без стрима и TTS."""
+        try:
+            if self.think_fn is not None:
+                return str(self.think_fn(str(messages[-1].get("content", ""))) or "")
+            if self.router is None:
+                return ""
+            result = complete_safe(
+                self.router, messages, task_type="chat", max_tokens=max_tokens
+            )
+            self._cost["chat"] += float((result or {}).get("cost_rub") or 0.0)
+            return str((result or {}).get("text") or "")
+        except Exception as exc:  # noqa: BLE001 - guard не должен ронять чат
+            wake_log.error("chat code-guard retry: {}: {}", type(exc).__name__, exc)
+            return ""
 
     def _answer_chat_collect(
         self,
@@ -1397,7 +1456,19 @@ class WakeLoop:
                     self._tts_first_ms = speaker.first_sound_ms
                     self._speaking = False
                     self._speaker = None
-        return "".join(parts).strip()
+        full_text = "".join(parts).strip()
+        if _is_code_request(command) and not _has_code_fence(full_text):
+            wake_log.info("chat code-guard: повторный запрос с требованием fenced-блока")
+            retry_messages = messages + [
+                {"role": "system", "content": CODE_GUARD_INSTRUCTION}
+            ]
+            retry = self._chat_retry_text(retry_messages, chat_tokens)
+            full_text = retry if _has_code_fence(retry) else CODE_GUARD_FAILURE
+            wake_log.info(
+                "chat code-guard: {}",
+                "fenced OK" if _has_code_fence(full_text) else "честный отказ",
+            )
+        return _normalize_chat_text(full_text)
 
     def _answer_search_collect(
         self,

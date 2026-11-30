@@ -953,6 +953,7 @@ function renderAgentTasks(tasks) {
     const meta = document.createElement('span');
     meta.className = 'muted';
     meta.textContent = `${task.state || '—'} · ${Number(task.cost_so_far || 0).toFixed(2)} ₽ · ${task.tier || 'cheap'}`;
+    if (task.abort_reason) meta.textContent += ` · ${task.abort_reason}`;
     main.append(title, meta);
     const actions = document.createElement('div');
     actions.className = 'agent-row-actions';
@@ -966,7 +967,19 @@ function renderAgentTasks(tasks) {
     action('Diff', () => loadAgentDiff(task.id));
     if (task.prompt_path) action('Промпт', () => loadAgentPrompt(task.id));
     if (task.state === 'awaiting_confirm' || task.state === 'review') {
-      action('Подтвердить', () => agentConfirm(task.id, true));
+      const applyBlocked = task.state === 'review' && task.tests_ok === false;
+      const confirm = document.createElement('button');
+      confirm.className = 'ghost-btn';
+      confirm.textContent = task.state === 'review' ? 'Применить' : 'Подтвердить';
+      confirm.disabled = applyBlocked;
+      confirm.addEventListener('click', () => agentConfirm(task.id, true));
+      actions.append(confirm);
+      if (applyBlocked) {
+        const reason = document.createElement('span');
+        reason.className = 'muted';
+        reason.textContent = 'тесты не PASS';
+        actions.append(reason);
+      }
       action('Отклонить', () => agentConfirm(task.id, false));
     }
     if (task.state === 'done') action('Откат', () => agentRollback(task.id));
@@ -996,10 +1009,15 @@ function showAgentReview(payload) {
   const tests = payload.tests || {};
   const summary = document.createElement('div');
   summary.className = 'muted';
-  summary.textContent = `Тесты: ${tests.ok ? 'PASS' : 'FAIL'} · стоимость: ${Number(payload.cost || 0).toFixed(2)} ₽ · оценка: ${Number(payload.est_rub || 0).toFixed(2)} ₽`;
+  const testsOk = payload.tests_ok === true || tests.ok === true;
+  summary.textContent = `Тесты: ${testsOk ? 'PASS' : 'FAIL'} · стоимость: ${Number(payload.cost || 0).toFixed(2)} ₽ · оценка: ${Number(payload.est_rub || 0).toFixed(2)} ₽`;
+  if (payload.abort_reason) summary.textContent += ` · ${payload.abort_reason}`;
   ui.agentReview.append(summary);
   if (payload.diff) ui.agentReview.append(makeCodeCard('diff', payload.diff));
   if (tests.output) ui.agentReview.append(makeCodeCard('tests', tests.output));
+  const opencode = payload.opencode_output || {};
+  if (opencode.stdout) ui.agentReview.append(makeCodeCard('opencode stdout', opencode.stdout));
+  if (opencode.stderr) ui.agentReview.append(makeCodeCard('opencode stderr', opencode.stderr));
 }
 
 function loadAgentDiff(taskId) {

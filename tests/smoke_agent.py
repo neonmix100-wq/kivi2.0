@@ -33,6 +33,7 @@ class FakeWorktree:
         self.removed = False
         self.commits: list[str] = []
         self.merges: list[str] = []
+        self.applies: list[str] = []
         self.reverted = False
         self.merge_commit = ""
 
@@ -47,6 +48,11 @@ class FakeWorktree:
     def commit(self, message: str) -> str:
         self.commits.append(message)
         return "sha-worktree"
+
+    def apply_paths(self, message: str) -> str:
+        self.applies.append(message)
+        self.merge_commit = "apply-sha"
+        return self.merge_commit
 
     def merge(self, message: str) -> str:
         self.merges.append(message)
@@ -106,6 +112,7 @@ def make_agent(
                 "confirm_above_rub": 0.3,
                 "worktree_dir": tmp / "agent_work",
                 "prompts_dir": tmp / "prompts",
+                "tasks_file": tmp / f"tasks_{uuid.uuid4().hex[:5]}.json",
             }
         ),
         audit=audit,
@@ -182,7 +189,7 @@ def main() -> int:
     ok &= check("OpenCode cwd=worktree", bool(code3.calls) and code3.calls[-1] == str(wt3.root), str(code3.calls))
     ok &= check("diff показан", "diff --git" in str(running.get("diff")), str(running.get("diff"))[:80])
     applied = agent3.confirm(t3["id"], True)
-    ok &= check("confirm -> done + merge", applied.get("state") == "done" and bool(wt3.merges))
+    ok &= check("confirm -> done + apply", applied.get("state") == "done" and bool(wt3.applies))
     ok &= check("pending_restart=true", bool(applied.get("pending_restart")))
     rolled = agent3.rollback(t3["id"])
     ok &= check(

@@ -6,6 +6,8 @@ OpenCode, test-runner, worktree и audit инъектируются для smoke
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -47,6 +49,10 @@ class AgentConfig:
         self.confirm_above_rub = max(0.0, float(raw.get("confirm_above_rub") or 0.3))
         self.worktree_dir = Path(raw.get("worktree_dir") or DATA_DIR / "agent_work")
         self.prompts_dir = Path(raw.get("prompts_dir") or DATA_DIR / "prompts")
+        self.tasks_file = Path(raw.get("tasks_file") or DATA_DIR / "agent_tasks.json")
+        self.usage_db = Path(raw.get("usage_db") or DATA_DIR / "kivi.db")
+        self.opencode_timeout_s = max(1.0, float(raw.get("opencode_timeout_s") or 180.0))
+        self.task_timeout_s = max(1.0, float(raw.get("task_timeout_s") or 240.0))
 
 
 class AgentOrchestrator:
@@ -78,6 +84,85 @@ class AgentOrchestrator:
         self._notify = notify
         self._lock = threading.RLock()
         self._tasks: dict[str, dict[str, Any]] = {}
+        self._load_tasks()
+
+    # --- персист задач ---
+
+    def _load_tasks(self) -> None:
+        """Поднять задачи с диска; running/testing после падения -> aborted."""
+        try:
+            raw = json.loads(self.config.tasks_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        items = raw.get("tasks") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            task = dict(item)
+            task["_worktree"] = None
+            if task.get("state") in ("running", "testing", "applying"):
+                task["error"] = "interrupted: ядро перезапущено"
+                task["abort_reason"] = task["error"]
+                task["tests_ok"] = False
+                task["state"] = "aborted"
+                task["updated_ts"] = time.time()
+                self._tasks[str(task["id"])] = task
+                self._audit(
+                    str(task["id"]), "aborted", "interrupted", detail=task["error"]
+                )
+            else:
+                self._tasks[str(task["id"])] = task
+        if any(str(item.get("state")) == "aborted" for item in items):
+            self._persist_tasks()
+
+    def _persist_tasks(self) -> None:
+        """Атомарно сохранить все задачи (без внутренних объектов)."""
+        try:
+            self.config.tasks_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"tasks": [self._public(task) for task in self._tasks.values()]}
+            tmp = self.config.tasks_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.config.tasks_file)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("agent: tasks persist: {}", exc)
+
+    def _check_watchdog(self, task: dict[str, Any]) -> bool:
+        """running/testing дольше лимита -> aborted(timeout)."""
+        if task.get("state") not in ("running", "testing"):
+            return False
+        started_values = [
+            float(task.get(key) or 0.0)
+            for key in ("state_started_ts", "updated_ts")
+            if task.get(key)
+        ]
+        started = min(started_values) if started_values else 0.0
+        if started and time.time() - started > self.config.task_timeout_s:
+            self._finish_abort(task, "timeout: задача превысила 240 с")
+            return True
+        return False
+
+    def check_watchdogs(self) -> int:
+        """Публичная проверка для API status/list."""
+        aborted = 0
+        with self._lock:
+            for task in list(self._tasks.values()):
+                if self._check_watchdog(task):
+                    aborted += 1
+        return aborted
+
+    def _usage_cost_since(self, started_ts: float) -> float:
+        """Стоимость из usage за период запуска OpenCode; 0, если БД нет."""
+        try:
+            with sqlite3.connect(str(self.config.usage_db)) as connection:
+                row = connection.execute(
+                    "SELECT COALESCE(SUM(cost_rub), 0) FROM usage WHERE ts >= ?",
+                    (float(started_ts),),
+                ).fetchone()
+            return float((row or [0])[0] or 0.0)
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            return 0.0
 
     # --- helpers ---
 
@@ -121,6 +206,9 @@ class AgentOrchestrator:
             raise ValueError(f"agent: неизвестное состояние {state!r}")
         task["state"] = state
         task["updated_ts"] = time.time()
+        task["state_started_ts"] = task["updated_ts"]
+        if state == "aborted":
+            task["tests_ok"] = False
         self._emit(
             "agent_state",
             {
@@ -130,6 +218,7 @@ class AgentOrchestrator:
             },
         )
         self._audit(task["id"], state, "state")
+        self._persist_tasks()
 
     def _questions(self, kind: str, topic: str) -> list[str]:
         if kind == "fix":
@@ -245,6 +334,8 @@ class AgentOrchestrator:
             "cost_so_far": 0.0,
             "iterations": 0,
             "tests": {},
+            "tests_ok": False,
+            "abort_reason": "",
             "diff": "",
             "prompt_path": "",
             "summary": "",
@@ -267,6 +358,7 @@ class AgentOrchestrator:
         return {"ok": True, **self._public(task)}
 
     def status(self, task_id: str | None = None) -> dict[str, Any] | list[dict[str, Any]]:
+        self.check_watchdogs()
         with self._lock:
             if task_id:
                 task = self._tasks.get(str(task_id))
@@ -325,6 +417,10 @@ class AgentOrchestrator:
                     return self._review_install(task)
                 return self._run_b(task)
             if task["state"] == "review":
+                if task.get("kind") != "install" and not task.get("tests_ok"):
+                    self._audit(task_id, "review", "blocked_tests")
+                    self._finish_abort(task, "review запрещён: тесты не PASS")
+                    return {"ok": False, **self._public(task)}
                 if not ok:
                     self._audit(task_id, "review", "reject")
                     self._finish_abort(task, "review отклонён")
@@ -365,10 +461,19 @@ class AgentOrchestrator:
             self._finish_abort(task, f"worktree: {exc}")
             return {"ok": False, **self._public(task)}
         task["_worktree"] = worktree
-        self._audit(task_id, "running", "worktree", detail=str(getattr(worktree, "root", "")))
+        task["base_sha"] = str(getattr(worktree, "base_sha", "") or "")
+        self._audit(
+            task_id,
+            "running",
+            "worktree",
+            detail={"root": str(getattr(worktree, "root", "")), "base_sha": task["base_sha"]},
+        )
         base_prompt = self._build_prompt(task_id, task["kind"], task["topic"])
         runs = 0
+        tests_ok = False
         while runs <= self.config.max_iterations:
+            if self._check_watchdog(task):
+                return {"ok": False, **self._public(task)}
             runs += 1
             self._state(task, "running")
             prompt = base_prompt
@@ -378,10 +483,41 @@ class AgentOrchestrator:
                     + str(task.get("tests", {}).get("output", ""))[-3000:]
                 )
                 task["iterations"] += 1
-            result = self._run_code(prompt, worktree)
+            run_started = time.time()
+            try:
+                result = self._run_code(prompt, worktree)
+            except Exception as exc:  # noqa: BLE001 - OpenCode не должен ронять ядро
+                result = {
+                    "text": "",
+                    "stderr": f"{type(exc).__name__}: {exc}",
+                    "cost_rub": 0.0,
+                }
+                self._audit(task_id, "running", "opencode_error", detail=str(exc)[:1000])
             cost = float(result.get("cost_rub", 0.0) or 0.0)
+            if cost <= 0:
+                cost = self._usage_cost_since(run_started)
             task["cost_so_far"] = round(float(task["cost_so_far"]) + cost, 5)
-            self._audit(task_id, "running", "opencode", cost, detail=str(result)[:500])
+            stdout = str(result.get("stdout") or result.get("text") or "")
+            raw = result.get("raw") if isinstance(result.get("raw"), dict) else {}
+            stderr = str(result.get("stderr") or raw.get("stderr") or "")
+            returncode = result.get("returncode", raw.get("returncode"))
+            task["opencode_output"] = {
+                "stdout": stdout[-4000:],
+                "stderr": stderr[-4000:],
+            }
+            self._audit(
+                task_id,
+                "running",
+                "opencode",
+                cost,
+                detail={
+                    "stdout": stdout[-3000:],
+                    "stderr": stderr[-3000:],
+                    "returncode": returncode,
+                },
+            )
+            if self._check_watchdog(task):
+                return {"ok": False, **self._public(task)}
             if task["cost_so_far"] > self.config.max_task_rub:
                 self._finish_abort(
                     task,
@@ -389,21 +525,44 @@ class AgentOrchestrator:
                     f"{self.config.max_task_rub:.2f} ₽",
                 )
                 return {"ok": False, **self._public(task)}
+            changed = self._worktree_has_changes(worktree)
+            if not changed:
+                tests = {
+                    "ok": False,
+                    "output": "OpenCode не дал изменений",
+                    "reason": "no_changes",
+                }
+                task["tests"] = tests
+                task["tests_ok"] = False
+                self._audit(task_id, "testing", "no_changes", detail=tests["output"])
+                if runs >= self.config.max_iterations + 1:
+                    self._finish_abort(task, "OpenCode не дал изменений; fix-loop исчерпан")
+                    return {"ok": False, **self._public(task)}
+                continue
             self._state(task, "testing")
             tests = self._call_tests(worktree, runs)
             task["tests"] = tests
+            tests_ok = bool(tests.get("ok"))
+            task["tests_ok"] = tests_ok
             self._audit(
-                task_id, "testing", "pass" if tests.get("ok") else "fail", detail=tests
+                task_id, "testing", "pass" if tests_ok else "fail", detail=tests
             )
-            if tests.get("ok"):
+            if self._check_watchdog(task):
+                return {"ok": False, **self._public(task)}
+            if tests_ok:
                 break
             if runs >= self.config.max_iterations + 1:
                 self._finish_abort(task, "fix-loop исчерпан: тесты не прошли")
                 return {"ok": False, **self._public(task)}
+        if not tests_ok:
+            # Защита от случайного выхода из цикла без PASS.
+            self._finish_abort(task, "тесты не PASS: review запрещён")
+            return {"ok": False, **self._public(task)}
         try:
             task["diff"] = worktree.diff()
         except Exception as exc:  # noqa: BLE001
             task["diff"] = f"(diff недоступен: {exc})"
+        task["tests_ok"] = True
         task["summary"] = "Тесты PASS; жду review."
         self._state(task, "review")
         self._emit(
@@ -412,9 +571,12 @@ class AgentOrchestrator:
                 "id": task_id,
                 "diff": task["diff"],
                 "tests": task["tests"],
+                "tests_ok": True,
                 "cost": task["cost_so_far"],
                 "est_rub": task["est_rub"],
                 "plan": task["plan"],
+                "opencode_output": task.get("opencode_output", {}),
+                "abort_reason": "",
             },
         )
         self._audit(
@@ -436,6 +598,7 @@ class AgentOrchestrator:
             return {"ok": False, **self._public(task)}
         task["install_preview"] = preview
         task["diff"] = str(preview.get("code") or "")
+        task["tests_ok"] = True  # установка проверяется sandbox/review, не test-runner
         task["summary"] = "Установка ждёт review manifest/code."
         self._state(task, "review")
         self._emit(
@@ -444,6 +607,7 @@ class AgentOrchestrator:
                 "id": task["id"],
                 "diff": task["diff"],
                 "tests": {},
+                "tests_ok": True,
                 "cost": 0.0,
                 "plan": task["plan"],
                 "install": True,
@@ -497,15 +661,19 @@ class AgentOrchestrator:
         self._state(task, "applying")
         try:
             worktree.commit(f"agent {task['id']}: {task['topic']}")
-            merge_commit = worktree.merge(f"agent: merge {task['id']}")
-        except Exception as exc:  # noqa: BLE001
-            self._finish_abort(task, f"merge: {exc}")
+            if not hasattr(worktree, "apply_paths"):
+                raise RuntimeError("worktree не умеет apply_paths")
+            apply_commit = worktree.apply_paths(
+                f"agent: apply {task['id']} (only kivi/skills/app/tests/config)"
+            )
+        except Exception as exc:  # noqa: BLE001 - ошибка apply не должна ронять ядро
+            self._finish_abort(task, f"apply: {exc}")
             return {"ok": False, **self._public(task)}
         task["pending_restart"] = True
-        task["merge_commit"] = merge_commit
+        task["merge_commit"] = apply_commit
         task["summary"] = "Изменения применены. Нужен перезапуск ядра."
         self._audit(
-            task["id"], "applying", "merge", task["cost_so_far"], detail=merge_commit
+            task["id"], "applying", "apply_paths", task["cost_so_far"], detail=apply_commit
         )
         self._state(task, "done")
         self._emit(
@@ -523,14 +691,34 @@ class AgentOrchestrator:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("agent: cleanup {}: {}", task["id"], exc)
         task["error"] = str(reason)
+        task["abort_reason"] = str(reason)
         task["summary"] = f"Aborted: {reason}"
+        task["tests_ok"] = False
         self._state(task, "aborted")
         self._emit(
-            "agent_review", {"id": task["id"], "review": "aborted", **self._public(task)}
+            "agent_review",
+            {
+                "id": task["id"],
+                "review": "aborted",
+                "tests_ok": False,
+                "abort_reason": task["abort_reason"],
+                **self._public(task),
+            },
         )
         self._audit(task["id"], "aborted", "error", detail=reason)
 
     # --- инъекции ---
+
+    def _worktree_has_changes(self, worktree: Any) -> bool:
+        checker = getattr(worktree, "has_changes", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("agent: has_changes: {}", exc)
+                return False
+        # Старые тестовые объекты без git-статуса: не блокируем выполнение.
+        return True
 
     def _run_code(self, prompt: str, worktree: Any) -> dict[str, Any]:
         root = getattr(worktree, "root", worktree)
@@ -539,8 +727,12 @@ class AgentOrchestrator:
         else:
             from kivi.brain.providers import OpenCodeCLI
 
-            result = OpenCodeCLI().complete_code(prompt, workdir=str(root))
-        return dict(result or {}) if isinstance(result, dict) else {"text": str(result)}
+            result = OpenCodeCLI(timeout=self.config.opencode_timeout_s).complete_code(
+                prompt, workdir=str(root)
+            )
+        if isinstance(result, dict):
+            return dict(result)
+        return {"text": str(result)}
 
     def _call_tests(self, worktree: Any, iteration: int) -> dict[str, Any]:
         root = getattr(worktree, "root", worktree)
@@ -548,6 +740,8 @@ class AgentOrchestrator:
             result = self._test_runner(root, iteration)
         except TypeError:
             result = self._test_runner(root)
+        except Exception as exc:  # noqa: BLE001 - тест-раннер не должен ронять ядро
+            return {"ok": False, "output": f"test-runner: {type(exc).__name__}: {exc}"}
         if isinstance(result, bool):
             return {"ok": result, "output": "", "tests": {}}
         data = dict(result or {})
@@ -570,7 +764,7 @@ class AgentOrchestrator:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=300,
+                timeout=240,
             )
             output.append(f"=== {path.name} rc={completed.returncode} ===")
             output.append((completed.stdout or "")[-2500:])

@@ -277,7 +277,7 @@ fallback_local_and_warn`.
 | `skills` | `dir: skills`, `installed_dir: skills/installed`, auto-disable 3, timeout 30 с; `files_roots` (Downloads/Documents/Desktop/D:\), `files_exclude` (.env, *.db, node_modules, .git, Windows, Program Files); browser/vision/music/telegram/home/rag | Реестр, политика и файловые корни |
 | `planner` | `strategy: llm_with_fallback`, `catalog_max_tokens: 400`, `fallback_on_parse_error: true` | Планировщик умений |
 | `gap_closer` | `min_frequency: 3`, `reactivate_threshold: 0.7`, `compose_enabled: true`, `ask_enabled: true` | Закрытие пробелов |
-| `agent` | `max_iterations: 3`, `max_task_rub: 5`, `confirm_above_rub: 0.3`, `worktree_dir: data/agent_work`, `prompts_dir: data/prompts` | Самообучение: песочница, лимиты, review |
+| `agent` | `max_iterations: 3`, `max_task_rub: 5`, `confirm_above_rub: 0.3`, `worktree_dir: data/agent_work`, `prompts_dir: data/prompts`, `tasks_file: data/agent_tasks.json`, `opencode_timeout_s: 180`, `task_timeout_s: 240` | Самообучение: песочница, лимиты, review |
 | `search` | `enabled: true`, `max_results: 3`, `timeout_s: 15`, `fact_keywords` (кто/что/когда/…) | DuckDuckGo |
 | `conversation` | `enabled: true`, `silence_s: 8`, `end_phrases` (конец диалога/заверши диалог/отбой), `greeting_phrases` | Окно диалога |
 | `memory` | `enabled: true`, `vault_path: memory`, kinds profile/schedule/tasks/topics/people, reflect 20 реплик/10 мин/60 с/300 с, `retrieve_k: 4`, `embed_model: baai/bge-m3` | Долгая память |
@@ -428,10 +428,13 @@ timeout 300 с.
 - [x] **Контекстный chat:** длинные/мета-реплики не уходят в `action_gap`/манифест;
   `почему не можешь`, жалобы на скрипты и повтор — chat по истории; повтор одного
   ответа 2+ раза за сессию принудительно переспрашивается без повтора.
-- [x] **Самообучение:** диагностика/промпты/код в git-worktree, тесты до review
-  (fix-loop ≤3), diff и стоимость в review, apply/merge только после confirm,
-  rollback через revert, audit `data/logs/agent_audit.jsonl`; установка скиллов
-  из whitelist-каталога с sha256/sandbox/регрессиями.
+- [x] **Самообучение:** диагностика/промпты/код в git-worktree, `base_sha`-diff
+  только по `kivi/skills/app/tests/config.yaml`, тесты до review (fix-loop ≤3),
+  apply только этих путей (без merge ветки), diff/стоимость/stdout/stderr в review,
+  apply/rollback только после confirm, watchdog 240 с, персист `data/agent_tasks.json`;
+  установка скиллов из whitelist-каталога с sha256/sandbox/регрессиями.
+- [x] **Честный код в чате:** запросы кода/промптов выдаются fenced-блоком в ответе,
+  phantom-действия запрещены; при отсутствии fence — один пере-спрос, затем честный отказ.
 - [x] **Код-окна в чате:** fenced-блоки и промпты отображаются как `code-card`
   с языком, копированием точного raw, сворачиванием длинных блоков; весь
   модельный текст экранируется.

@@ -117,6 +117,9 @@ agent:
   confirm_above_rub: 0.3
   worktree_dir: "data/agent_work"
   prompts_dir: "data/prompts"
+  tasks_file: "data/agent_tasks.json"
+  opencode_timeout_s: 180
+  task_timeout_s: 240
 
 gap_closer:
   min_frequency: 3          # пытаться закрыть пробел после 3 запросов
