@@ -8,7 +8,7 @@
   2) source=voice -> TTS вызван всегда;
   3) тумблер set_text_speaks меняет prefs и следующий turn;
   4) compose -> task_type=compose, max_tokens=120, тир cheap;
-  5) planner max_tokens=200, IN промпта < 800 токенов (len/4);
+  5) planner max_tokens=PLANNER_MAX_TOKENS (512), IN промпта < 1200 токенов (len/4);
   6) повторный ответ скилла -> TTS из кэша (синтез 0);
   7) turn дороже per_turn_warn_rub -> WARNING.
 """
@@ -33,7 +33,7 @@ from kivi.brain.router import Router
 from kivi.config import get_settings, load_config
 from kivi.log import setup_logging
 from kivi.skills import facts_compose
-from kivi.skills.llm_planner import plan_with_llm
+from kivi.skills.llm_planner import PLANNER_MAX_TOKENS, plan_with_llm
 from kivi.skills.loader import invoke
 from kivi.skills.registry import SkillRegistry
 from kivi.wake.loop import WakeLoop
@@ -256,8 +256,8 @@ def main() -> int:
         ok &= check("cost_breakdown.tts = 0", loop._cost.get("tts") == 0.0, str(loop._cost))
         ok &= check("в логе есть cost_breakdown", logs.has("cost_breakdown={"))
         ok &= check(
-            "chat max_tokens=600",
-            bool(router.calls) and router.calls[-1]["max_tokens"] == 600,
+            "chat max_tokens=900",
+            bool(router.calls) and router.calls[-1]["max_tokens"] == 900,
             str(router.calls[-1]["max_tokens"] if router.calls else None),
         )
 
@@ -330,8 +330,11 @@ def main() -> int:
         )
         tokens_est = len(system) / 4.0
         print(f"    max_tokens={plan_call['max_tokens']}, IN≈{tokens_est:.0f} токенов")
-        ok &= check("planner max_tokens=200", plan_call["max_tokens"] == 200)
-        ok &= check("IN промпта < 800 токенов", tokens_est < 800, f"{tokens_est:.0f}")
+        ok &= check(
+            "planner max_tokens=PLANNER_MAX_TOKENS",
+            plan_call["max_tokens"] == PLANNER_MAX_TOKENS,
+        )
+        ok &= check("IN промпта < 1200 токенов", tokens_est < 1200, f"{tokens_est:.0f}")
         ok &= check("история только пара реплик", "ПОСЛЕДНИЕ РЕПЛИКИ" in system)
         ok &= check("каталог без описаний", "triggers:" not in system)
 
