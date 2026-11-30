@@ -513,10 +513,12 @@ class WakeLoop:
             from kivi.skills.gaps import get_gap_log
             from kivi.skills.planner import Planner as _Planner
             from kivi.skills.registry import SkillRegistry as _SkillRegistry
+            from kivi.skills.registry import set_registry as _set_registry
 
             registry = _SkillRegistry.from_config(self.settings.section("skills"))
             registry.scan()
             self.skills = registry
+            _set_registry(registry)
             self.gaps = get_gap_log()
             # Тот же router: в dry-run смоуке планировщик ничего не потратит.
             self.planner = _Planner(registry, router=router, gaps=self.gaps)

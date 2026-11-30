@@ -200,13 +200,13 @@ def main() -> int:
     )
 
 
-    print("\n--- 5) FAIL -> fix-loop; 4-я попытка -> aborted ---")
+    print("\n--- 5) FAIL -> fix-loop; 3-я попытка -> aborted ---")
     agent4, wt4, code4, tests4, _audit4 = make_agent(
         tmp=TMP, tests=FakeTests([False, False, False, False])
     )
     t4 = agent4.start("fix", "починить тест", mode="B")
     failed = agent4.confirm(t4["id"], True)
-    ok &= check("4 попытки OpenCode", len(code4.calls) == 4, str(len(code4.calls)))
+    ok &= check("3 попытки OpenCode", len(code4.calls) == 3, str(len(code4.calls)))
     ok &= check("fix-loop -> aborted", failed.get("state") == "aborted", str(failed.get("state")))
     ok &= check("worktree удалён после abort", wt4.removed)
 

@@ -56,6 +56,8 @@ class AgentConfig:
         self.usage_db = Path(raw.get("usage_db") or DATA_DIR / "kivi.db")
         self.opencode_timeout_s = max(1.0, float(raw.get("opencode_timeout_s") or 180.0))
         self.task_timeout_s = max(1.0, float(raw.get("task_timeout_s") or 240.0))
+        value = raw.get("auto_learn_max_rub")
+        self.auto_learn_max_rub = 1.0 if value is None else max(0.0, float(value))
 
 
 class AgentOrchestrator:
@@ -71,6 +73,7 @@ class AgentOrchestrator:
         test_runner: Any | None = None,
         catalog: Catalog | None = None,
         notify: Any | None = None,
+        registry: Any | None = None,
     ) -> None:
         if isinstance(config, AgentConfig):
             self.config = config
@@ -85,6 +88,7 @@ class AgentOrchestrator:
             repo_root=PROJECT_ROOT,
         )
         self._notify = notify
+        self._registry = registry
         self._lock = threading.RLock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._load_tasks()
@@ -124,7 +128,9 @@ class AgentOrchestrator:
         """Атомарно сохранить все задачи (без внутренних объектов)."""
         try:
             self.config.tasks_file.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"tasks": [self._public(task) for task in self._tasks.values()]}
+            with self._lock:
+                items = list(self._tasks.values())
+            payload = {"tasks": [self._public(task) for task in items]}
             tmp = self.config.tasks_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.config.tasks_file)
@@ -151,6 +157,9 @@ class AgentOrchestrator:
         aborted = 0
         with self._lock:
             for task in list(self._tasks.values()):
+                if task.get("auto") and task.get("state") in ("running", "testing"):
+                    # auto-worker сам проверяет свой timeout и владеет worktree.
+                    continue
                 if self._check_watchdog(task):
                     aborted += 1
         return aborted
@@ -202,7 +211,8 @@ class AgentOrchestrator:
             logger.warning("agent: audit: {}", exc)
 
     def _public(self, task: dict[str, Any]) -> dict[str, Any]:
-        return {key: value for key, value in task.items() if not key.startswith("_")}
+        snapshot = dict(task)
+        return {key: value for key, value in snapshot.items() if not key.startswith("_")}
 
     def _state(self, task: dict[str, Any], state: str) -> None:
         if state not in STATES:
@@ -296,6 +306,7 @@ class AgentOrchestrator:
         mode: str = "B",
         source: str = "",
         tier: str | None = None,
+        auto: bool = False,
     ) -> dict[str, Any]:
         """Диагноз -> вопросы -> план -> оценка; ожидание confirm."""
         kind = str(kind or "fix").lower()
@@ -314,6 +325,27 @@ class AgentOrchestrator:
             prompt_chars=len(prompt_seed) * 4 + 2000,
             output_tokens=900 if mode == "B" else 600,
         )
+        wants_auto = bool(auto)
+        auto_enabled = wants_auto and kind == "generate" and mode == "B"
+        auto_blocked = ""
+        if wants_auto and not auto_enabled:
+            auto_enabled = False
+            auto_blocked = "авто-обучение только для generate/B"
+        auto_budget = self.config.auto_learn_max_rub
+        if auto_enabled and float(est["est_rub"]) > auto_budget:
+            auto_enabled = False
+            auto_blocked = (
+                f"оценка {float(est['est_rub']):.2f} ₽ > лимита авто-обучения "
+                f"{auto_budget:.2f} ₽"
+            )
+        if auto_enabled:
+            confirm_required = False
+        else:
+            confirm_required = requires_confirm(
+                chosen_tier,
+                float(est["est_rub"]),
+                confirm_above_rub=self.config.confirm_above_rub,
+            )
         task: dict[str, Any] = {
             "id": task_id,
             "kind": kind,
@@ -323,19 +355,31 @@ class AgentOrchestrator:
             "state": "planning",
             "tier": chosen_tier,
             "est_rub": float(est["est_rub"]),
-            "confirm_required": requires_confirm(
-                chosen_tier, float(est["est_rub"]), confirm_above_rub=self.config.confirm_above_rub
-            ),
+            "confirm_required": confirm_required,
+            "auto": bool(auto_enabled),
+            "auto_budget_rub": auto_budget,
+            "auto_blocked": auto_blocked,
+            "hot_reload": False,
+            "skill_name": "",
+            "validation": {},
             "limits": {
                 "max_iterations": self.config.max_iterations,
                 "max_task_rub": self.config.max_task_rub,
                 "confirm_above_rub": self.config.confirm_above_rub,
+                "auto_learn_max_rub": auto_budget,
             },
             "questions": self._questions(kind, str(topic)),
             "plan": (
-                f"Диагноз/фича: {topic}. "
-                + ("Сохранить только промпт." if mode == "A" else
-                   "Создать worktree, написать код и тесты, прогнать тесты, показать diff.")
+                f"Авто-навык: {topic}. Worktree, код, тесты, валидатор, apply, hot reload."
+                if auto_enabled
+                else (
+                    f"Диагноз/фича: {topic}. "
+                    + (
+                        "Сохранить только промпт."
+                        if mode == "A"
+                        else "Создать worktree, написать код и тесты, прогнать тесты, показать diff."
+                    )
+                )
             ),
             "cost_so_far": 0.0,
             "iterations": 0,
@@ -359,6 +403,17 @@ class AgentOrchestrator:
             self._state(task, "aborted")
             self._audit(task_id, "aborted", "budget", detail=task["error"])
             return {"ok": False, **self._public(task)}
+        if auto_enabled:
+            self._state(task, "running")
+            self._emit("agent_review", {"id": task_id, "review": "auto_start", **self._public(task)})
+            thread = threading.Thread(
+                target=self._auto_worker,
+                args=(task,),
+                name=f"agent-{task_id}",
+                daemon=True,
+            )
+            thread.start()
+            return {"ok": True, **self._public(task)}
         self._state(task, "awaiting_confirm")
         self._emit("agent_review", {"id": task_id, "review": "start", **self._public(task)})
         return {"ok": True, **self._public(task)}
@@ -477,7 +532,7 @@ class AgentOrchestrator:
         base_prompt = self._build_prompt(task_id, task["kind"], task["topic"])
         runs = 0
         tests_ok = False
-        while runs <= self.config.max_iterations:
+        while runs < self.config.max_iterations:
             if self._check_watchdog(task):
                 return {"ok": False, **self._public(task)}
             runs += 1
@@ -531,6 +586,15 @@ class AgentOrchestrator:
                     f"{self.config.max_task_rub:.2f} ₽",
                 )
                 return {"ok": False, **self._public(task)}
+            if task.get("auto"):
+                auto_limit = float(task.get("auto_budget_rub") or 0.0)
+                if auto_limit and task["cost_so_far"] > auto_limit:
+                    self._finish_abort(
+                        task,
+                        f"авто-обучение: стоимость {task['cost_so_far']:.2f} ₽ "
+                        f"> лимита {auto_limit:.2f} ₽",
+                    )
+                    return {"ok": False, **self._public(task)}
             changed = self._worktree_has_changes(worktree)
             if not changed:
                 tests = {
@@ -541,7 +605,7 @@ class AgentOrchestrator:
                 task["tests"] = tests
                 task["tests_ok"] = False
                 self._audit(task_id, "testing", "no_changes", detail=tests["output"])
-                if runs >= self.config.max_iterations + 1:
+                if runs >= self.config.max_iterations:
                     self._finish_abort(task, "OpenCode не дал изменений; fix-loop исчерпан")
                     return {"ok": False, **self._public(task)}
                 continue
@@ -557,7 +621,7 @@ class AgentOrchestrator:
                 return {"ok": False, **self._public(task)}
             if tests_ok:
                 break
-            if runs >= self.config.max_iterations + 1:
+            if runs >= self.config.max_iterations:
                 self._finish_abort(task, "fix-loop исчерпан: тесты не прошли")
                 return {"ok": False, **self._public(task)}
         if not tests_ok:
@@ -590,6 +654,180 @@ class AgentOrchestrator:
         )
         return {"ok": True, **self._public(task)}
 
+
+    def _auto_worker(self, task: dict[str, Any]) -> None:
+        """Фоновый worker auto-режима: OpenCode -> тесты -> validator -> apply."""
+        try:
+            self._run_b(task)
+        except Exception as exc:  # noqa: BLE001 - worker не должен ронять процесс
+            if task.get("state") not in ("aborted", "done"):
+                self._finish_abort(task, f"auto: {type(exc).__name__}: {exc}")
+            return
+        if task.get("state") != "review":
+            return
+        try:
+            self._auto_finish(task)
+        except Exception as exc:  # noqa: BLE001 - auto finish не должен ронять процесс
+            if task.get("state") not in ("aborted", "done"):
+                self._finish_abort(task, f"auto finish: {type(exc).__name__}: {exc}")
+
+    def _auto_finish(self, task: dict[str, Any]) -> None:
+        """Проверить diff, валидатор, применить только разрешённые пути и hot reload."""
+        if not task.get("tests_ok"):
+            self._finish_abort(task, "авто: тесты не PASS")
+            return
+        worktree = task.get("_worktree")
+        if worktree is None:
+            self._finish_abort(task, "авто: worktree потерян")
+            return
+
+        paths = worktree.status_paths()
+        skills: set[str] = set()
+        tests: set[str] = set()
+        unexpected: list[str] = []
+        for line in paths:
+            rel = line[3:].strip().strip('"').replace("\\", "/") if len(line) > 3 else ""
+            if rel.startswith("skills/installed/"):
+                parts = rel.split("/")
+                if len(parts) >= 3 and parts[2] not in ("", ".gitkeep"):
+                    skills.add(parts[2])
+                else:
+                    unexpected.append(rel)
+            elif rel.startswith("tests/") and rel.count("/") == 1 and rel.endswith(".py"):
+                tests.add(rel)
+            else:
+                unexpected.append(rel)
+
+        if unexpected:
+            task["auto_blocked"] = True
+            task["summary"] = (
+                "Нужно подтверждение: изменения вне скилла: "
+                + ", ".join(unexpected[:5])
+            )
+            self._state(task, "review")
+            self._emit(
+                "agent_review",
+                {
+                    "id": task["id"],
+                    "review": "auto_blocked",
+                    "paths": unexpected,
+                    "diff": task.get("diff", ""),
+                },
+            )
+            self._audit(task["id"], "review", "auto_blocked", detail=unexpected)
+            return
+
+        if len(skills) != 1:
+            self._finish_abort(
+                task, f"авто: ожидался один скилл, найдено {sorted(skills)}"
+            )
+            return
+        name = next(iter(skills))
+        expected_test = {f"tests/test_{name}.py"}
+        if tests and tests != expected_test:
+            self._finish_abort(task, f"авто: неожиданные тесты {sorted(tests)}")
+            return
+
+        skill_dir = Path(worktree.root) / "skills" / "installed" / name
+        if not skill_dir.is_dir():
+            self._finish_abort(task, f"авто: нет папки {skill_dir}")
+            return
+
+        from kivi.skills.validator import validate_generated_skill
+
+        result = validate_generated_skill(skill_dir, task["topic"])
+        task["validation"] = result
+        task["skill_name"] = name
+        if not result.get("ok"):
+            reason = "; ".join(result.get("errors") or ["неизвестная ошибка"])[:500]
+            self._finish_abort(task, f"валидатор: {reason}")
+            return
+
+        applied = self._apply(
+            task,
+            restart=False,
+            summary=f"Навык «{name}» применён, проверяю загрузку.",
+            emit=False,
+        )
+        if not applied.get("ok"):
+            return
+
+        hot_reload = False
+        try:
+            registry = self._registry
+            if registry is None:
+                from kivi.skills.registry import get_registry
+
+                registry = get_registry()
+            registry.scan()
+            manifest = registry.get(name)
+            from kivi.skills.planner import Planner
+
+            found = Planner(registry, gaps=object()).match(task["topic"]) if manifest else None
+            hot_reload = bool(
+                manifest is not None and found is not None and found[0].name == name
+            )
+            if not hot_reload:
+                task["error"] = "hot reload: навык не найден планировщиком"
+        except Exception as exc:  # noqa: BLE001 - hot reload не должен ронять процесс
+            task["error"] = f"hot reload: {type(exc).__name__}: {exc}"
+
+
+        if hot_reload:
+            task["pending_restart"] = False
+            task["hot_reload"] = True
+            task["skill_name"] = name
+            task["summary"] = f"Навык «{name}» создан, проверен и подключён."
+            self._state(task, "done")
+            self._emit(
+                "info",
+                {
+                    "text": task["summary"],
+                    "id": task["id"],
+                    "skill": name,
+                    "hot_reload": True,
+                },
+            )
+            self._emit(
+                "agent_review",
+                {
+                    "id": task["id"],
+                    "review": "done",
+                    "skill": name,
+                    "hot_reload": True,
+                    **self._public(task),
+                },
+            )
+            self._audit(task["id"], "done", "hot_reload", detail=name)
+            return
+
+        task["pending_restart"] = True
+        task["hot_reload"] = False
+        task["summary"] = (
+            f"Навык «{name}» применён, но не подтвердился после hot reload. "
+            "Нужен перезапуск."
+        )
+        self._state(task, "done")
+        self._emit(
+            "info",
+            {
+                "text": task["summary"],
+                "id": task["id"],
+                "skill": name,
+                "hot_reload": False,
+            },
+        )
+        self._emit(
+            "agent_review",
+            {
+                "id": task["id"],
+                "review": "done",
+                "skill": name,
+                "hot_reload": False,
+                **self._public(task),
+            },
+        )
+        self._audit(task["id"], "done", "hot_reload_failed", detail=name)
 
     def _review_install(self, task: dict[str, Any]) -> dict[str, Any]:
         """Показать manifest/code установки до confirm, ничего не копируя."""
@@ -659,7 +897,14 @@ class AgentOrchestrator:
         self._emit("info", {"text": task["summary"]})
         return {"ok": True, **self._public(task)}
 
-    def _apply(self, task: dict[str, Any]) -> dict[str, Any]:
+    def _apply(
+        self,
+        task: dict[str, Any],
+        *,
+        restart: bool = True,
+        summary: str = "",
+        emit: bool = True,
+    ) -> dict[str, Any]:
         worktree = task.get("_worktree")
         if worktree is None:
             self._finish_abort(task, "worktree потерян")
@@ -675,17 +920,26 @@ class AgentOrchestrator:
         except Exception as exc:  # noqa: BLE001 - ошибка apply не должна ронять ядро
             self._finish_abort(task, f"apply: {exc}")
             return {"ok": False, **self._public(task)}
-        task["pending_restart"] = True
+        task["pending_restart"] = bool(restart)
         task["merge_commit"] = apply_commit
-        task["summary"] = "Изменения применены. Нужен перезапуск ядра."
+        task["summary"] = summary or (
+            "Изменения применены. Нужен перезапуск ядра."
+            if restart
+            else "Изменения применены."
+        )
         self._audit(
             task["id"], "applying", "apply_paths", task["cost_so_far"], detail=apply_commit
         )
         self._state(task, "done")
-        self._emit(
-            "info",
-            {"text": "Обновление готово, перезапустить ядро?", "id": task["id"]},
-        )
+        if emit:
+            self._emit(
+                "info",
+                {
+                    "text": task["summary"],
+                    "id": task["id"],
+                    "restart": bool(restart),
+                },
+            )
         return {"ok": True, **self._public(task)}
 
     def _finish_abort(self, task: dict[str, Any], reason: str) -> None:

@@ -958,10 +958,10 @@ class ApiServer:
         return self._agent
 
     def agent_start(
-        self, kind: str, topic: str, mode: str = "B", source: str = ""
+        self, kind: str, topic: str, mode: str = "B", source: str = "", auto: bool = False
     ) -> dict[str, Any]:
         return self.agent_service().start(
-            kind, topic, mode=mode, source=source
+            kind, topic, mode=mode, source=source, auto=bool(auto)
         )
 
     def agent_status(self, task_id: str = "") -> Any:
@@ -1055,6 +1055,7 @@ class ApiServer:
                 str(message.get("topic") or ""),
                 str(message.get("mode") or "B"),
                 str(message.get("source") or ""),
+                bool(message.get("auto")),
             )
             await self._reply(websocket, result)
         elif command == "agent_status":

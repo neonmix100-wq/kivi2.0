@@ -213,7 +213,7 @@ def main() -> int:
     )
     t2 = agent2.start("feature", "ничего не делать", mode="B")
     result2 = agent2.confirm(t2["id"], True)
-    ok &= check("4 попытки OpenCode", len(code2.calls) == 4, str(len(code2.calls)))
+    ok &= check("3 попытки OpenCode", len(code2.calls) == 3, str(len(code2.calls)))
     ok &= check("тесты не запускались", tests2.calls == 0, str(tests2.calls))
     ok &= check("state aborted", result2.get("state") == "aborted", str(result2.get("state")))
     ok &= check("review не открыт", not any(
@@ -232,7 +232,7 @@ def main() -> int:
     )
     t3 = agent3.start("fix", "сломанный тест", mode="B")
     result3 = agent3.confirm(t3["id"], True)
-    ok &= check("4 тестовых попытки", tests3.calls == 4, str(tests3.calls))
+    ok &= check("3 тестовых попытки", tests3.calls == 3, str(tests3.calls))
     ok &= check("state aborted", result3.get("state") == "aborted")
     ok &= check("tests_ok=false в payload", result3.get("tests_ok") is False, str(result3.get("tests_ok")))
     ok &= check("apply не вызывался", not fail_wt.apply_calls)

@@ -51,6 +51,7 @@ __all__ = [
     "load_skills_config",
     "normalize_text",
     "phrase_score",
+    "set_registry",
 ]
 
 DEFAULT_SKILLS_DIR = "skills"
@@ -517,6 +518,12 @@ class SkillRegistry:
 
 
 _default_registry: SkillRegistry | None = None
+
+
+def set_registry(registry: SkillRegistry | None) -> None:
+    """Подменить общий реестр: ядро регистрирует свой экземпляр для hot reload."""
+    global _default_registry
+    _default_registry = registry
 
 
 def get_registry(*, refresh: bool = False) -> SkillRegistry:
