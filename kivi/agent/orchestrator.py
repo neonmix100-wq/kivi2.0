@@ -23,6 +23,7 @@ from loguru import logger
 from kivi.agent.audit import AuditLog
 from kivi.agent.catalog import Catalog
 from kivi.agent.cost import estimate, requires_confirm
+from kivi.agent.skill_contract import GENERATED_SKILL_CONTRACT
 from kivi.agent.worktree import Worktree
 from kivi.config import DATA_DIR, PROJECT_ROOT
 
@@ -255,6 +256,7 @@ class AgentOrchestrator:
             "install": "Установи скилл из каталога после проверки manifest/sha256.",
         }.get(kind, "Выполни задачу в изолированной ветке.")
         topic_line = " ".join(str(topic).split())
+        contract = GENERATED_SKILL_CONTRACT if kind == "generate" else ""
         return (
             f"# {task_id}: {topic_line}\n\n"
             "ЗАДАЧА:\n"
@@ -270,6 +272,7 @@ class AgentOrchestrator:
             "Новые тесты проходят; обязательные регрессии проходят; diff минимален.\n\n"
             "ФОРМА СДАЧИ:\n"
             "Список изменённых файлов, тесты PASS/FAIL, краткое объяснение и diff.\n"
+            f"{contract}"
         )
 
     def _save_prompt(self, task: dict[str, Any]) -> Path:

@@ -15,4 +15,5 @@ smoke_schedule_canon
 smoke_reflect_sched
 smoke_chat_agent
 smoke_opencode_prompt
+smoke_skill_validator
 smoke_agent_gate
