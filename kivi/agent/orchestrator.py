@@ -254,8 +254,9 @@ class AgentOrchestrator:
             "generate": "Создай новый скилл в skills/installed через песочницу и тесты.",
             "install": "Установи скилл из каталога после проверки manifest/sha256.",
         }.get(kind, "Выполни задачу в изолированной ветке.")
+        topic_line = " ".join(str(topic).split())
         return (
-            f"# {task_id}\n\n"
+            f"# {task_id}: {topic_line}\n\n"
             "ЗАДАЧА:\n"
             f"{topic}\n"
             f"{target}\n\n"

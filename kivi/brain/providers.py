@@ -340,17 +340,38 @@ def _jobs_root_from_config() -> Path:
     return path if path.is_absolute() else root / path
 
 
+def _cmd_target(cmd_path: str) -> str | None:
+    """Реальный .exe из npm-обёртки .cmd; None, если не разобрать."""
+    try:
+        text = Path(cmd_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r'"([^"]+\.exe)"', text, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    parent = str(Path(cmd_path).parent)
+    raw = match.group(1).replace("%~dp0%", parent).replace("%dp0%", parent)
+    target = Path(raw)
+    if not target.is_absolute():
+        target = Path(cmd_path).parent / target
+    return str(target) if target.is_file() else None
+
+
 def _resolve_executable(name: str) -> str | None:
     """Путь к исполняемому файлу.
 
-    На Windows npm ставит рядом .cmd-обёртку: CreateProcess не запускает .cmd по
-    «голому» имени, поэтому предпочитаем файл с расширением.
+    На Windows npm ставит рядом .cmd-обёртку. Сначала ищем настоящий .exe:
+    .cmd запускается через cmd.exe и режет аргумент по переводу строки.
     """
     if os.name == "nt":
-        for suffix in (".cmd", ".exe", ".bat"):
+        for suffix in (".exe", ".cmd", ".bat"):
             found = shutil.which(name + suffix)
-            if found:
+            if not found:
+                continue
+            if suffix == ".exe":
                 return found
+            target = _cmd_target(found)
+            return target or found
     return shutil.which(name)
 
 
@@ -397,8 +418,8 @@ class OpenCodeCLI:
 
     def complete_code(self, prompt: str, workdir: str | Path | None = None) -> dict:
         """Выполнить задачу кодом. Возвращает text/tokens/cost_rub/raw (cost = 0)."""
-        text = str(prompt).strip()
-        if not text:
+        raw_text = str(prompt).strip()
+        if not raw_text:
             raise ProviderError("opencode: пустой промпт")
 
         binary = _resolve_executable(self.executable)
@@ -408,6 +429,12 @@ class OpenCodeCLI:
                 "его в PATH) — до этого задачи code будут уходить в облако по "
                 "brain.escalation."
             )
+
+        text = raw_text
+        if binary.lower().endswith((".cmd", ".bat")):
+            # cmd.exe режет аргумент по переводу строки; аварийный путь —
+            # отправляем одной строкой, чтобы задача не потерялась.
+            text = " ".join(raw_text.split())
 
         directory = self._make_job_dir(workdir)
         # argv[0] остаётся "opencode" (как в документации CLI), а .cmd-обёртку
