@@ -15,7 +15,12 @@ from kivi.brain.persona import PERSONA_PROMPT
 from kivi.brain.session import Session
 from kivi.config import get_settings
 from kivi.log import setup_logging
-from kivi.wake.loop import WakeLoop
+from kivi.wake.loop import (
+    PHANTOM_ACTION_REPLY,
+    WakeLoop,
+    _agent_request_kind,
+    _guard_phantom_action,
+)
 
 TMP = PROJECT_ROOT / "data" / "tmp"
 
@@ -228,6 +233,81 @@ def main() -> int:
         "в PERSONA_PROMPT есть запрет",
         "Не обещай и не приписывай себе действия" in PERSONA_PROMPT,
     )
+
+    print("\n--- 9) phantom future без «сейчас» ---")
+    loop8, _api8, _spoken8, _think8 = make_loop(
+        think_responses=["Я брошу кубик сама, выпало 4."]
+    )
+    response8, route8 = loop8.handle_command(
+        "расскажи про кубик", source="text", speak=False
+    )
+    ok &= check("route=chat", route8 == "chat", route8)
+    ok &= check("есть не выполняла", "не выполняла" in response8.lower(), response8)
+    ok &= check("нет выпало", "выпало" not in response8.lower(), response8)
+
+    loop9, _api9, _spoken9, _think9 = make_loop(
+        think_responses=["Брошу кубик сама, выпало 4."]
+    )
+    response9, route9 = loop9.handle_command(
+        "что будет с кубиком", source="text", speak=False
+    )
+    ok &= check("route=chat", route9 == "chat", route9)
+    ok &= check("future в начале заменён", response9 == PHANTOM_ACTION_REPLY, response9)
+    ok &= check("нет выпало", "выпало" not in response9.lower(), response9)
+
+    print("\n--- 10) негативный future не заменяется ---")
+    loop10, _api10, _spoken10, _think10 = make_loop(
+        think_responses=["Сейчас не брошу кубик."]
+    )
+    response10, route10 = loop10.handle_command(
+        "что будет с кубиком", source="text", speak=False
+    )
+    ok &= check("route=chat", route10 == "chat", route10)
+    ok &= check("ответ не phantom", response10 != PHANTOM_ACTION_REPLY, response10)
+    ok &= check("не брошу сохранено", "не брошу" in response10.lower(), response10)
+
+    print("\n--- 11) формы «научи/научите» ---")
+    ok &= check("_agent_request_kind научи", _agent_request_kind("научи бросать кубик") == "generate")
+    ok &= check("_agent_request_kind научите", _agent_request_kind("научите бросать кубик") == "generate")
+    ok &= check("_agent_request_kind научи меня", _agent_request_kind("научи меня бросать кубик") == "")
+    ok &= check("_agent_request_kind научился", _agent_request_kind("научился бросать кубик") == "")
+
+    loop11, api11, _spoken11, _think11 = make_loop(
+        result={"ok": True, "id": "a11", "state": "awaiting_confirm", "cost_known": False}
+    )
+    _response11, route11 = loop11.handle_command(
+        "научи бросать кубик", source="text", speak=False
+    )
+    ok &= check("научи -> route=agent", route11 == "agent", route11)
+    ok &= check(
+        "научи -> agent_start generate",
+        bool(api11 and api11.calls) and api11.calls[-1].get("kind") == "generate",
+        str(api11.calls[-1] if api11 and api11.calls else None),
+    )
+
+    loop12, api12, _spoken12, _think12 = make_loop(
+        result={"ok": True, "id": "a12", "state": "awaiting_confirm", "cost_known": False}
+    )
+    _response12, route12 = loop12.handle_command(
+        "научи меня бросать кубик", source="text", speak=False
+    )
+    ok &= check("научи меня -> route=chat", route12 == "chat", route12)
+    ok &= check("научи меня -> agent_start не вызван", not api12.calls, str(api12.calls))
+
+    loop13, api13, _spoken13, _think13 = make_loop(
+        result={"ok": True, "id": "a13", "state": "awaiting_confirm", "cost_known": False}
+    )
+    _response13, route13 = loop13.handle_command(
+        "научите бросать кубик", source="text", speak=False
+    )
+    ok &= check("научите -> route=agent", route13 == "agent", route13)
+    ok &= check(
+        "научите -> agent_start generate",
+        bool(api13 and api13.calls) and api13.calls[-1].get("kind") == "generate",
+        str(api13.calls[-1] if api13 and api13.calls else None),
+    )
+
+    ok &= check("_guard_phantom_action future helper", _guard_phantom_action("Я брошу кубик.") == PHANTOM_ACTION_REPLY)
 
     print(f"\nSMOKE_CHAT_AGENT {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

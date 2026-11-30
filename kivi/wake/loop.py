@@ -177,7 +177,10 @@ TOOL_ACTION_REPLY = (
 def _agent_request_kind(text: str) -> str:
     """«научись ...» или создание скилла/навыка/инструмента -> generate."""
     lowered = str(text or "").replace("ё", "е").lower()
-    if "научись" in lowered:
+    for match in re.finditer(r"\bнаучи(?:сь|те)?\b", lowered):
+        after = lowered[match.end() : match.end() + 8]
+        if re.match(r"\s+меня\b", after):
+            continue
         return "generate"
     for verb in _AGENT_CREATE_VERBS:
         start = 0
@@ -211,7 +214,7 @@ def _guard_phantom_action(text: str) -> str:
                 continue
             return PHANTOM_ACTION_REPLY
     future = (
-        r"(?:^|[.!?]\s+)(?:я\s+)?(?:сейчас|сразу|тут же)\b[^.!?]{0,40}?"
+        r"(?:^|[.!?]\s+)(?:я\s+)?(?:сейчас\s+|сразу\s+|тут же\s+)?(?:я\s+)?"
         r"(?:" + "|".join(re.escape(verb) for verb in _PHANTOM_FUTURE) + r")\b"
     )
     if re.search(future, lowered):
