@@ -372,6 +372,7 @@ class AgentOrchestrator:
             "engine": "",
             "model": "",
             "cost_known": False,
+            "terminal": False,
             "limits": {
                 "max_iterations": self.config.max_iterations,
                 "max_task_rub": self.config.max_task_rub,
@@ -815,6 +816,7 @@ class AgentOrchestrator:
             restart=False,
             summary=f"Навык «{name}» применён, проверяю загрузку.",
             emit=False,
+            terminal=False,
         )
         if not applied.get("ok"):
             return
@@ -846,6 +848,7 @@ class AgentOrchestrator:
             task["skill_name"] = name
             task["summary"] = f"Навык «{name}» создан, проверен и подключён."
             self._state(task, "done")
+            task["terminal"] = True
             self._emit(
                 "info",
                 {
@@ -876,6 +879,7 @@ class AgentOrchestrator:
             "Нужен перезапуск."
         )
         self._state(task, "done")
+        task["terminal"] = True
         self._emit(
             "info",
             {
@@ -972,6 +976,7 @@ class AgentOrchestrator:
         restart: bool = True,
         summary: str = "",
         emit: bool = True,
+        terminal: bool = True,
     ) -> dict[str, Any]:
         worktree = task.get("_worktree")
         if worktree is None:
@@ -998,7 +1003,9 @@ class AgentOrchestrator:
         self._audit(
             task["id"], "applying", "apply_paths", task["cost_so_far"], detail=apply_commit
         )
-        self._state(task, "done")
+        if terminal:
+            self._state(task, "done")
+            task["terminal"] = True
         if emit:
             self._emit(
                 "info",

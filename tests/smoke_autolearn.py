@@ -104,7 +104,11 @@ def wait_state(agent: AgentOrchestrator, task_id: str, state: str, timeout: floa
     last: dict[str, Any] = {}
     while time.monotonic() < deadline:
         last = agent.status(task_id)
-        if isinstance(last, dict) and last.get("state") == state:
+        if (
+            isinstance(last, dict)
+            and last.get("state") == state
+            and (state != "done" or last.get("terminal") is True)
+        ):
             return last
         time.sleep(0.05)
     return last
