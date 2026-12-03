@@ -317,6 +317,10 @@ function handleMessage(message) {
       setAgentState(`review ${message.id || ''} · ${Number(message.cost || 0).toFixed(2)} ₽`);
       loadAgentTasks();
       break;
+    case 'skills_changed':
+      loadSkills();
+      noteEvent(`skills_changed: ${message.skill || ''}`);
+      break;
     case 'audio_device_changed': {
       const label = DEVICE_LABELS[message.kind] || 'Звук';
       showToast(
@@ -1011,6 +1015,10 @@ function showAgentReview(payload) {
   summary.className = 'muted';
   const testsOk = payload.tests_ok === true || tests.ok === true;
   summary.textContent = `Тесты: ${testsOk ? 'PASS' : 'FAIL'} · стоимость: ${Number(payload.cost || 0).toFixed(2)} ₽ · оценка: ${Number(payload.est_rub || 0).toFixed(2)} ₽`;
+  const engine = String(payload.engine || '').trim();
+  const model = String(payload.model || '').trim();
+  const costKnown = payload.cost_known === true ? 'цена известна' : 'цена неизвестна';
+  summary.textContent += ` · ${engine || 'engine: —'} · ${model || 'model: —'} · ${costKnown}`;
   if (payload.abort_reason) summary.textContent += ` · ${payload.abort_reason}`;
   ui.agentReview.append(summary);
   if (payload.diff) ui.agentReview.append(makeCodeCard('diff', payload.diff));
