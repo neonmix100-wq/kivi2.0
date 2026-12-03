@@ -355,6 +355,12 @@ class SkillRegistry:
             raise ValueError(f"нет файла точки входа {entry_file}")
         return manifest.model_copy(update={"path": manifest_path.parent})
 
+    def hot_reload(self) -> list[SkillManifest]:
+        """Пересканировать скиллы без перезапуска ядра и обновить каталог."""
+        manifests = self.scan()
+        self._catalog_generation = int(getattr(self, "_catalog_generation", 0)) + 1
+        return manifests
+
     def _ensure_scanned(self) -> None:
         if not self._scanned:
             self.scan()

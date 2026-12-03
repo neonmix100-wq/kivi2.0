@@ -48,11 +48,11 @@ PLANNER_MAX_TOKENS = 512
 PLANNER_COMMAND_CHARS = 600
 MAX_CATALOG_SKILLS = 30
 CHARS_PER_TOKEN = 3  # грубая оценка для русского текста (как в Session)
-ROUTES = ("skill", "search", "chat", "action_gap")
+ROUTES = ("skill", "search", "chat", "action_gap", "learn")
 
 SYSTEM_PROMPT = """Ты — планировщик умений Киви. По команде и каталогу выбери маршрут.
 Ответ — СТРОГО JSON без markdown:
-{"skill_name": "имя" | null, "args": {}, "route": "skill|search|chat|action_gap",
+{"skill_name": "имя" | null, "args": {}, "route": "skill|search|learn|chat|action_gap",
  "confidence": 0.0, "missing": [{"capability": "...", "why": "..."}]}
 Правила:
 - skill — каталог покрывает команду; chat — разговор, контекст, мета-вопросы
@@ -63,6 +63,9 @@ SYSTEM_PROMPT = """Ты — планировщик умений Киви. По �
   «список умений»). «Почему не можешь», «что мешает», «исправь», «ты помнишь
   о чём мы» — это chat с опорой на историю, НЕ capabilities и НЕ действие.
 - Если сомневаешься — chat. Не выдумывай action_gap для описаний и жалоб.
+- learn — если нужен безопасный локальный навык (чистые вычисления/текст,
+  без сети, установок и правок ядра), верни route="learn", confidence>=0.7 и
+  missing=[{name, triggers, description}] с 3+ триггерами. Иначе chat.
 - «запомни/в расписание/поставь задачу/запиши» -> remember, args {kind:
   schedule|task|preference|fact, what, when?}. Для schedule давай days
   (ПН-ПТ/ВС-ПТ/будни/СБ,ВС/ДД.ММ), start и end (HH:MM), what. «с X по Y» ->
@@ -241,7 +244,7 @@ def _derive_route(
     if route == "action_gap":
         # Только явный action_gap; без missing Planner всё равно сделает chat.
         return "action_gap"
-    if route in ("chat", "search"):
+    if route in ("chat", "search", "learn"):
         return route
     # route=skill без валидного имени и любые неизвестные значения — разговор.
     return "chat"
@@ -270,24 +273,46 @@ def _validate(
     if not isinstance(missing_raw, list):
         return None, "parse_error"
 
-    missing: list[dict[str, str]] = []
-    for item in missing_raw:
-        if isinstance(item, str):
-            capability = item.strip()
-            if capability:
-                missing.append({"capability": capability, "why": ""})
-        elif isinstance(item, dict):
-            capability = str(item.get("capability") or "").strip()
-            if not capability:
-                continue
-            missing.append(
+    route_hint = str(payload.get("route") or "").strip().lower()
+    missing: list[dict[str, Any]] = []
+    if route_hint == "learn":
+        item = missing_raw[0] if missing_raw and isinstance(missing_raw[0], dict) else {}
+        learn_name = str(item.get("name") or item.get("capability") or "").strip()
+        triggers_raw = item.get("triggers") or []
+        triggers = [
+            str(value).strip()
+            for value in triggers_raw
+            if isinstance(value, str) and str(value).strip()
+        ] if isinstance(triggers_raw, list) else []
+        description = str(item.get("description") or "").strip()
+        if learn_name:
+            missing = [
                 {
-                    "capability": capability,
-                    "why": str(item.get("why") or "").strip(),
+                    "name": learn_name,
+                    "capability": learn_name,
+                    "triggers": triggers,
+                    "description": description,
+                    "why": "нужен безопасный локальный навык",
                 }
-            )
-        else:
-            return None, "parse_error"
+            ]
+    else:
+        for item in missing_raw:
+            if isinstance(item, str):
+                capability = item.strip()
+                if capability:
+                    missing.append({"capability": capability, "why": ""})
+            elif isinstance(item, dict):
+                capability = str(item.get("capability") or "").strip()
+                if not capability:
+                    continue
+                missing.append(
+                    {
+                        "capability": capability,
+                        "why": str(item.get("why") or "").strip(),
+                    }
+                )
+            else:
+                return None, "parse_error"
 
     if skill_name is not None:
         manifest = registry.get(skill_name)
@@ -301,6 +326,8 @@ def _validate(
     if route == "action_gap" and not missing:
         # action_gap без missing — не пробел, а обычный разговор.
         route = "chat"
+    if route == "learn" and not missing:
+        route = "chat"
 
     confidence_raw = payload.get("confidence")
     try:
@@ -308,6 +335,9 @@ def _validate(
     except (TypeError, ValueError):
         confidence = 1.0
     confidence = max(0.0, min(1.0, confidence))
+    if route == "learn" and confidence < 0.7:
+        route = "chat"
+        missing = []
 
     return {
         "skill_name": skill_name,

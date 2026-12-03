@@ -116,6 +116,7 @@ agent:
   max_task_rub: 5
   confirm_above_rub: 0.3
   worktree_dir: "data/agent_work"
+  auto_learn_max_rub: 1.0
   prompts_dir: "data/prompts"
   tasks_file: "data/agent_tasks.json"
   opencode_timeout_s: 180

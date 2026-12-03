@@ -1014,7 +1014,7 @@ class WakeLoop:
                 self._memory_ms = 0
                 self._tts_first_ms = -1
                 route = str((plan or {}).get("route") or "chat")
-                if route not in ("skill", "search", "action_gap", "chat"):
+                if route not in ("skill", "search", "action_gap", "chat", "learn"):
                     route = "chat"
                 if route == "skill" and (plan is None or plan.get("skill") is None):
                     route = "chat"
@@ -1065,6 +1065,8 @@ class WakeLoop:
                     response = self._answer_search_collect(
                         text, plan, started, speak=bool(speak)
                     )
+                elif route == "learn":
+                    response = self._start_learn(text, plan, src, speak=bool(speak))
                 elif route == "action_gap":
                     response = self._answer_action_gap_collect(
                         text, plan, started, speak=bool(speak)
@@ -1225,6 +1227,51 @@ class WakeLoop:
             month_spent,
             str(response or "")[:80],
         )
+
+    def _start_learn(
+        self, command: str, plan: dict | None, source: str, *, speak: bool
+    ) -> str:
+        """Запустить auto-обучение безопасному навыку и ответить честно."""
+        missing = (plan or {}).get("missing") or []
+        first = missing[0] if missing and isinstance(missing[0], dict) else {}
+        name = str(first.get("name") or first.get("capability") or command).strip()
+        starter = getattr(getattr(self, "api", None), "agent_start", None)
+        if not callable(starter):
+            response = (
+                "Не могу начать обучение: API агента недоступно. "
+                "Ничего не выполнено."
+            )
+        else:
+            try:
+                result = starter(
+                    kind="generate",
+                    topic=command,
+                    mode="B",
+                    source=source,
+                    auto=True,
+                    scope="skill",
+                )
+            except Exception as exc:  # noqa: BLE001 - обучение не должно ронять чат
+                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                error = result.get("error") if isinstance(result, dict) else "ошибка API"
+                response = (
+                    f"Не смогла начать обучение навыку «{name}»: {error}. "
+                    "Ничего не выполнено."
+                )
+            elif result.get("auto") is not True or str(result.get("state")) == "awaiting_confirm":
+                response = (
+                    f"Создала задачу на навык «{name}», но автоматическое обучение "
+                    "не разрешено. Нужно подтверждение; пока ничего не выполнено."
+                )
+            else:
+                response = f"Учусь: {name}. Покажу результат."
+                if speak:
+                    self._say_skill(response)
+                return response
+        if speak:
+            self._say_skill(response)
+        return response
 
     def _agent_start_reply(self, command: str, source: str) -> str | None:
         """Создать задачу агенту и вернуть честный текст ожидания confirm."""

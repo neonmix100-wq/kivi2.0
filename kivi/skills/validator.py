@@ -22,6 +22,7 @@ import yaml
 __all__ = ["validate_generated_skill"]
 
 FORBIDDEN_IMPORTS = (
+    "os",
     "subprocess",
     "socket",
     "requests",
@@ -198,6 +199,9 @@ def validate_generated_skill(
         except OSError as exc:
             _error(result, f"handler.py: не удалось прочитать: {exc}")
             return result
+        if len(code.encode("utf-8")) > 200_000:
+            _error(result, "handler.py: слишком большой файл")
+            return result
         result["errors"].extend(_static_errors(code))
         if result["errors"]:
             return result
@@ -215,6 +219,28 @@ def validate_generated_skill(
         )
         if best < 0.85:
             _error(result, "triggers не покрывают исходную фразу")
+            return result
+
+        try:
+            from kivi.skills.registry import get_registry, normalize_text
+
+            existing = get_registry()
+            own = {normalize_text(item) for item in manifest.triggers}
+            for other in existing.list_enabled():
+                if other.name == manifest.name:
+                    continue
+                foreign = {normalize_text(item) for item in other.triggers}
+                overlap = own & foreign
+                if overlap:
+                    _error(
+                        result,
+                        f"triggers пересекаются с {other.name}: "
+                        + ", ".join(sorted(overlap)[:3]),
+                    )
+                    break
+        except Exception:  # noqa: BLE001 - проверка пересечения не должна падать
+            pass
+        if result["errors"]:
             return result
 
         from kivi.skills.planner import Planner

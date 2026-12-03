@@ -17,4 +17,5 @@ smoke_chat_agent
 smoke_opencode_prompt
 smoke_skill_validator
 smoke_agent_auto
+smoke_autolearn
 smoke_agent_gate

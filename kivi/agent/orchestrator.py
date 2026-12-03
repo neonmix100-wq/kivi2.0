@@ -307,6 +307,7 @@ class AgentOrchestrator:
         source: str = "",
         tier: str | None = None,
         auto: bool = False,
+        scope: str = "skill",
     ) -> dict[str, Any]:
         """Диагноз -> вопросы -> план -> оценка; ожидание confirm."""
         kind = str(kind or "fix").lower()
@@ -326,11 +327,16 @@ class AgentOrchestrator:
             output_tokens=900 if mode == "B" else 600,
         )
         wants_auto = bool(auto)
-        auto_enabled = wants_auto and kind == "generate" and mode == "B"
+        auto_enabled = (
+            wants_auto
+            and kind == "generate"
+            and mode == "B"
+            and str(scope or "skill").lower() == "skill"
+        )
         auto_blocked = ""
         if wants_auto and not auto_enabled:
             auto_enabled = False
-            auto_blocked = "авто-обучение только для generate/B"
+            auto_blocked = "авто-обучение только для безопасного generate/B/skill"
         auto_budget = self.config.auto_learn_max_rub
         if auto_enabled and float(est["est_rub"]) > auto_budget:
             auto_enabled = False
@@ -352,6 +358,7 @@ class AgentOrchestrator:
             "topic": str(topic or "").strip(),
             "mode": mode,
             "source": str(source or ""),
+            "scope": str(scope or "skill"),
             "state": "planning",
             "tier": chosen_tier,
             "est_rub": float(est["est_rub"]),
@@ -362,6 +369,9 @@ class AgentOrchestrator:
             "hot_reload": False,
             "skill_name": "",
             "validation": {},
+            "engine": "",
+            "model": "",
+            "cost_known": False,
             "limits": {
                 "max_iterations": self.config.max_iterations,
                 "max_task_rub": self.config.max_task_rub,
@@ -495,6 +505,8 @@ class AgentOrchestrator:
         task = self._tasks.get(str(task_id))
         if task is None:
             return {"ok": False, "error": "agent: задача не найдена"}
+        if task.get("auto") and task.get("skill_name"):
+            return self._rollback_skill(task)
         worktree = task.get("_worktree")
         try:
             if worktree is not None and getattr(worktree, "merge_commit", ""):
@@ -508,6 +520,55 @@ class AgentOrchestrator:
         self._state(task, "rolled_back")
         self._emit("info", {"text": "Откат выполнен. Перезапустить ядро?"})
         self._audit(task_id, "rolled_back", "revert", detail=task["error"])
+        return {"ok": True, **self._public(task)}
+
+    def _rollback_skill(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Undo skill-only: папка скилла в корзину + hot reload без рестарта."""
+        import shutil
+
+        name = str(task.get("skill_name") or "")
+        target = PROJECT_ROOT / "skills" / "installed" / name
+        try:
+            if target.exists():
+                try:
+                    from send2trash import send2trash
+
+                    send2trash(str(target))
+                except ImportError:
+                    # send2trash не установлен: не удаляем безвозвратно,
+                    # переносим в карантин data/agent_trash.
+                    trash = DATA_DIR / "agent_trash"
+                    trash.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(target), str(trash / f"{name}_{uuid.uuid4().hex[:8]}"))
+        except Exception as exc:  # noqa: BLE001 - откат не должен ронять ядро
+            task["error"] = f"undo: {type(exc).__name__}: {exc}"
+        hot = False
+        try:
+            registry = self._registry
+            if registry is None:
+                from kivi.skills.registry import get_registry
+
+                registry = get_registry()
+            registry.hot_reload()
+            hot = True
+        except Exception as exc:  # noqa: BLE001
+            task["error"] = f"undo hot reload: {type(exc).__name__}: {exc}"
+        worktree = task.get("_worktree")
+        try:
+            if worktree is not None and getattr(worktree, "created", False):
+                worktree.remove()
+        except Exception as exc:  # noqa: BLE001
+            task["error"] = f"undo worktree: {exc}"
+        task["pending_restart"] = False
+        task["hot_reload"] = hot
+        task["summary"] = f"Скилл «{name}» удалён, реестр обновлён."
+        self._state(task, "rolled_back")
+        self._emit(
+            "info",
+            {"text": task["summary"], "id": task["id"], "skill": name, "undo": True},
+        )
+        self._emit("skills_changed", {"skill": name, "removed": True})
+        self._audit(task["id"], "rolled_back", "skill_undo", detail=name)
         return {"ok": True, **self._public(task)}
 
 
@@ -558,6 +619,9 @@ class AgentOrchestrator:
             if cost <= 0:
                 cost = self._usage_cost_since(run_started)
             task["cost_so_far"] = round(float(task["cost_so_far"]) + cost, 5)
+            task["engine"] = str(result.get("engine") or result.get("provider") or "")
+            task["model"] = str(result.get("model") or "")
+            task["cost_known"] = bool(result.get("cost_known", result.get("cost_rub") is not None))
             stdout = str(result.get("stdout") or result.get("text") or "")
             raw = result.get("raw") if isinstance(result.get("raw"), dict) else {}
             stderr = str(result.get("stderr") or raw.get("stderr") or "")
@@ -646,6 +710,9 @@ class AgentOrchestrator:
                 "est_rub": task["est_rub"],
                 "plan": task["plan"],
                 "opencode_output": task.get("opencode_output", {}),
+                "engine": task.get("engine", ""),
+                "model": task.get("model", ""),
+                "cost_known": task.get("cost_known", False),
                 "abort_reason": "",
             },
         )
@@ -759,7 +826,7 @@ class AgentOrchestrator:
                 from kivi.skills.registry import get_registry
 
                 registry = get_registry()
-            registry.scan()
+            registry.hot_reload()
             manifest = registry.get(name)
             from kivi.skills.planner import Planner
 
@@ -788,6 +855,7 @@ class AgentOrchestrator:
                     "hot_reload": True,
                 },
             )
+            self._emit("skills_changed", {"skill": name, "added": True})
             self._emit(
                 "agent_review",
                 {

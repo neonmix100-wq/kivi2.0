@@ -325,7 +325,7 @@ class Planner:
             attempted = meta.get("skill_attempted")
             if meta.get("ok"):
                 route = str(meta.get("route") or "").strip().lower()
-                if route not in ("search", "action_gap", "chat"):
+                if route not in ("search", "action_gap", "chat", "learn"):
                     route = "chat"
                 if route == "action_gap":
                     if not llm_missing or not _is_imperative_action(text):
@@ -333,6 +333,8 @@ class Planner:
                         missing = []
                     else:
                         missing = list(llm_missing)
+                elif route == "learn":
+                    missing = list(llm_missing)
                 else:
                     # chat и search закрываются без записи пробела.
                     missing = []
@@ -388,6 +390,8 @@ class Planner:
             if not missing:
                 missing = [{"capability": command, "why": "нет умения для действия"}]
             gap_id = self._record_gap(command, missing, attempted)
+        elif route == "learn":
+            missing = list(missing)
         else:
             missing = []
         return {
