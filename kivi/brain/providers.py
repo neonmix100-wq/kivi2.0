@@ -477,6 +477,8 @@ class OpenCodeCLI:
                 f"opencode завершился с кодом {completed.returncode}: {detail}"
             )
 
+        model_match = re.search(r">\s*build\s*[·:]\s*(\S+)", stdout, flags=re.IGNORECASE)
+        model = model_match.group(1).strip() if model_match else ""
         answer = clean_opencode_stdout(stdout)
         if not answer.strip():
             raise ProviderUnavailable(
@@ -494,10 +496,16 @@ class OpenCodeCLI:
             "tokens_in": 0,
             "tokens_out": 0,
             "cost_rub": 0.0,
+            "engine": "opencode",
+            "model": model,
+            "cost_known": bool(model),
+            "stdout": stdout,
             "raw": {
                 "returncode": completed.returncode,
                 "stderr": stderr[:300],
                 "workdir": str(directory),
                 "seconds": round(elapsed, 2),
+                "engine": "opencode",
+                "model": model,
             },
         }

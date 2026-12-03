@@ -258,7 +258,13 @@ class AgentOrchestrator:
             "Нужен режим A (только промпт) или B (код в песочнице)?",
         ]
 
-    def _build_prompt(self, task_id: str, kind: str, topic: str) -> str:
+    def _build_prompt(
+        self,
+        task_id: str,
+        kind: str,
+        topic: str,
+        missing: list[dict[str, Any]] | None = None,
+    ) -> str:
         target = {
             "fix": "Исправь дефект в изолированной ветке, добавь/обнови тесты.",
             "feature": "Добавь функцию в изолированной ветке, добавь тесты.",
@@ -267,19 +273,41 @@ class AgentOrchestrator:
         }.get(kind, "Выполни задачу в изолированной ветке.")
         topic_line = " ".join(str(topic).split())
         contract = GENERATED_SKILL_CONTRACT if kind == "generate" else ""
+        first = missing[0] if missing and isinstance(missing[0], dict) else {}
+        skill_name = str(first.get("name") or first.get("capability") or "").strip()
+        triggers = first.get("triggers") or []
+        if not isinstance(triggers, list):
+            triggers = []
+        trigger_text = ", ".join(str(item).strip() for item in triggers if str(item).strip())
+        description = str(first.get("description") or "").strip()
+        task_details = f"Тема: {topic_line}\n"
+        if skill_name:
+            task_details += f"Имя навыка: {skill_name}\n"
+        if triggers:
+            task_details += f"Триггеры: {trigger_text}\n"
+        if description:
+            task_details += f"Описание: {description}\n"
+        file_section = (
+            f"skills/installed/{skill_name or '<name>'}/skill.yaml\n"
+            f"skills/installed/{skill_name or '<name>'}/handler.py\n"
+            f"tests/test_{skill_name or '<name>'}.py\n"
+            "Все изменения — ВНУТРИ текущего worktree.\n"
+        )
         return (
             f"# {task_id}: {topic_line}\n\n"
             "ЗАДАЧА:\n"
             f"{topic}\n"
+            f"{task_details}"
             f"{target}\n\n"
             "ФАЙЛЫ:\n"
-            "Разрешено менять только файлы в текущем worktree; "
-            "skills/installed и tests — если это требует задача.\n\n"
+            f"{file_section}"
+            "skills/installed и tests в текущем worktree — если это требует задача.\n\n"
             "ЗАПРЕЩЕНО:\n"
-            "Читать/писать .env, *.db, секреты; менять budget, single-instance и "
-            "аудио-тракт без отдельного разрешения; выходить за worktree.\n\n"
+            "Выходить за пределы worktree; читать/писать .env, *.db, секреты; "
+            "использовать сеть, subprocess или установки в handler.py; менять "
+            "budget, single-instance и аудио-тракт без отдельного разрешения.\n\n"
             "ПРИЁМКА:\n"
-            "Новые тесты проходят; обязательные регрессии проходят; diff минимален.\n\n"
+            "Тесты скилла проходят, обязательный гейт проходит; diff минимален.\n\n"
             "ФОРМА СДАЧИ:\n"
             "Список изменённых файлов, тесты PASS/FAIL, краткое объяснение и diff.\n"
             f"{contract}"
@@ -290,7 +318,9 @@ class AgentOrchestrator:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{task['id']}.md"
         path.write_text(
-            self._build_prompt(task["id"], task["kind"], task["topic"]),
+            self._build_prompt(
+                task["id"], task["kind"], task["topic"], task.get("missing") or []
+            ),
             encoding="utf-8",
         )
         return path
@@ -308,6 +338,7 @@ class AgentOrchestrator:
         tier: str | None = None,
         auto: bool = False,
         scope: str = "skill",
+        missing: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Диагноз -> вопросы -> план -> оценка; ожидание confirm."""
         kind = str(kind or "fix").lower()
@@ -369,6 +400,7 @@ class AgentOrchestrator:
             "hot_reload": False,
             "skill_name": "",
             "validation": {},
+            "missing": list(missing or []),
             "engine": "",
             "model": "",
             "cost_known": False,
@@ -416,7 +448,6 @@ class AgentOrchestrator:
             return {"ok": False, **self._public(task)}
         if auto_enabled:
             self._state(task, "running")
-            self._emit("agent_review", {"id": task_id, "review": "auto_start", **self._public(task)})
             thread = threading.Thread(
                 target=self._auto_worker,
                 args=(task,),
@@ -426,7 +457,6 @@ class AgentOrchestrator:
             thread.start()
             return {"ok": True, **self._public(task)}
         self._state(task, "awaiting_confirm")
-        self._emit("agent_review", {"id": task_id, "review": "start", **self._public(task)})
         return {"ok": True, **self._public(task)}
 
     def status(self, task_id: str | None = None) -> dict[str, Any] | list[dict[str, Any]]:
@@ -591,7 +621,10 @@ class AgentOrchestrator:
             "worktree",
             detail={"root": str(getattr(worktree, "root", "")), "base_sha": task["base_sha"]},
         )
-        base_prompt = self._build_prompt(task_id, task["kind"], task["topic"])
+        base_prompt = self._build_prompt(
+            task_id, task["kind"], task["topic"], task.get("missing") or []
+        )
+        base_prompt += f"\nКОРЕНЬ WORKTREE: {getattr(worktree, 'root', '')}\n"
         runs = 0
         tests_ok = False
         while runs < self.config.max_iterations:
@@ -614,6 +647,7 @@ class AgentOrchestrator:
                     "text": "",
                     "stderr": f"{type(exc).__name__}: {exc}",
                     "cost_rub": 0.0,
+                    "cost_known": False,
                 }
                 self._audit(task_id, "running", "opencode_error", detail=str(exc)[:1000])
             cost = float(result.get("cost_rub", 0.0) or 0.0)
@@ -704,6 +738,7 @@ class AgentOrchestrator:
             "agent_review",
             {
                 "id": task_id,
+                "review": "review",
                 "diff": task["diff"],
                 "tests": task["tests"],
                 "tests_ok": True,
@@ -859,16 +894,6 @@ class AgentOrchestrator:
                 },
             )
             self._emit("skills_changed", {"skill": name, "added": True})
-            self._emit(
-                "agent_review",
-                {
-                    "id": task["id"],
-                    "review": "done",
-                    "skill": name,
-                    "hot_reload": True,
-                    **self._public(task),
-                },
-            )
             self._audit(task["id"], "done", "hot_reload", detail=name)
             return
 
@@ -887,16 +912,6 @@ class AgentOrchestrator:
                 "id": task["id"],
                 "skill": name,
                 "hot_reload": False,
-            },
-        )
-        self._emit(
-            "agent_review",
-            {
-                "id": task["id"],
-                "review": "done",
-                "skill": name,
-                "hot_reload": False,
-                **self._public(task),
             },
         )
         self._audit(task["id"], "done", "hot_reload_failed", detail=name)
@@ -1031,13 +1046,11 @@ class AgentOrchestrator:
         task["tests_ok"] = False
         self._state(task, "aborted")
         self._emit(
-            "agent_review",
+            "info",
             {
+                "text": task["summary"],
                 "id": task["id"],
-                "review": "aborted",
-                "tests_ok": False,
                 "abort_reason": task["abort_reason"],
-                **self._public(task),
             },
         )
         self._audit(task["id"], "aborted", "error", detail=reason)
