@@ -1234,6 +1234,7 @@ class WakeLoop:
         """Запустить auto-обучение безопасному навыку и ответить честно."""
         missing = (plan or {}).get("missing") or []
         first = missing[0] if missing and isinstance(missing[0], dict) else {}
+        spec = [first] if first else []
         name = str(first.get("name") or first.get("capability") or command).strip()
         starter = getattr(getattr(self, "api", None), "agent_start", None)
         if not callable(starter):
@@ -1250,7 +1251,7 @@ class WakeLoop:
                     source=source,
                     auto=True,
                     scope="skill",
-                    missing=missing,
+                    missing=spec,
                 )
             except Exception as exc:  # noqa: BLE001 - обучение не должно ронять чат
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}

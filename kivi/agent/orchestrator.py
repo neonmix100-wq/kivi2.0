@@ -104,24 +104,34 @@ class AgentOrchestrator:
         items = raw.get("tasks") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
             return
+        migrated = False
         for item in items:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
             task = dict(item)
             task["_worktree"] = None
-            if task.get("state") in ("running", "testing", "applying"):
-                task["error"] = "interrupted: ядро перезапущено"
+            state = str(task.get("state") or "")
+            if "terminal" not in task:
+                task["terminal"] = state in ("done", "aborted", "rolled_back")
+                migrated = True
+            if state in ("running", "testing", "applying"):
+                task["terminal"] = True
+                task["error"] = "interrupted: приложение остановлено"
                 task["abort_reason"] = task["error"]
                 task["tests_ok"] = False
                 task["state"] = "aborted"
                 task["updated_ts"] = time.time()
+                migrated = True
                 self._tasks[str(task["id"])] = task
                 self._audit(
                     str(task["id"]), "aborted", "interrupted", detail=task["error"]
                 )
             else:
+                if state in ("done", "aborted", "rolled_back") and task.get("terminal") is not True:
+                    task["terminal"] = True
+                    migrated = True
                 self._tasks[str(task["id"])] = task
-        if any(str(item.get("state")) == "aborted" for item in items):
+        if migrated:
             self._persist_tasks()
 
     def _persist_tasks(self) -> None:
@@ -228,6 +238,7 @@ class AgentOrchestrator:
                 "id": task["id"],
                 "state": state,
                 "cost_so_far": round(float(task.get("cost_so_far") or 0.0), 5),
+                "terminal": bool(task.get("terminal", False)),
             },
         )
         self._audit(task["id"], state, "state")
@@ -299,6 +310,9 @@ class AgentOrchestrator:
             f"{topic}\n"
             f"{task_details}"
             f"{target}\n\n"
+            "КАК ВЫПОЛНЯТЬ:\n"
+            "создай файлы инструментами в worktree; не выводи diff текстом; "
+            "не задавай уточняющих вопросов; запусти тесты скилла.\n\n"
             "ФАЙЛЫ:\n"
             f"{file_section}"
             "skills/installed и tests в текущем worktree — если это требует задача.\n\n"
@@ -313,16 +327,14 @@ class AgentOrchestrator:
             f"{contract}"
         )
 
-    def _save_prompt(self, task: dict[str, Any]) -> Path:
+    def _save_prompt(self, task: dict[str, Any], prompt: str | None = None) -> Path:
         directory = self.config.prompts_dir
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{task['id']}.md"
-        path.write_text(
-            self._build_prompt(
-                task["id"], task["kind"], task["topic"], task.get("missing") or []
-            ),
-            encoding="utf-8",
+        text = str(prompt) if prompt is not None else self._build_prompt(
+            task["id"], task["kind"], task["topic"], task.get("missing") or []
         )
+        path.write_text(text, encoding="utf-8")
         return path
 
 
@@ -443,11 +455,21 @@ class AgentOrchestrator:
             task["error"] = (
                 f"оценка {task['est_rub']:.2f} ₽ > лимита {self.config.max_task_rub:.2f} ₽"
             )
+            task["terminal"] = True
             self._state(task, "aborted")
             self._audit(task_id, "aborted", "budget", detail=task["error"])
             return {"ok": False, **self._public(task)}
         if auto_enabled:
             self._state(task, "running")
+            self._emit(
+                "agent_progress",
+                {
+                    "id": task_id,
+                    "state": "running",
+                    "auto": True,
+                    "summary": "авто-обучение запущено",
+                },
+            )
             thread = threading.Thread(
                 target=self._auto_worker,
                 args=(task,),
@@ -511,6 +533,7 @@ class AgentOrchestrator:
                     path = self._save_prompt(task)
                     task["prompt_path"] = str(path)
                     task["summary"] = f"Промпт сохранён: {path}"
+                    task["terminal"] = True
                     self._state(task, "done")
                     self._emit("info", {"text": task["summary"]})
                     self._audit(task_id, "done", "prompt_saved", detail=str(path))
@@ -548,6 +571,7 @@ class AgentOrchestrator:
             task["error"] = f"rollback: {exc}"
             self._audit(task_id, "rolled_back", "error", detail=str(exc))
         task["pending_restart"] = True
+        task["terminal"] = True
         self._state(task, "rolled_back")
         self._emit("info", {"text": "Откат выполнен. Перезапустить ядро?"})
         self._audit(task_id, "rolled_back", "revert", detail=task["error"])
@@ -593,6 +617,7 @@ class AgentOrchestrator:
         task["pending_restart"] = False
         task["hot_reload"] = hot
         task["summary"] = f"Скилл «{name}» удалён, реестр обновлён."
+        task["terminal"] = True
         self._state(task, "rolled_back")
         self._emit(
             "info",
@@ -625,6 +650,12 @@ class AgentOrchestrator:
             task_id, task["kind"], task["topic"], task.get("missing") or []
         )
         base_prompt += f"\nКОРЕНЬ WORKTREE: {getattr(worktree, 'root', '')}\n"
+        try:
+            prompt_path = self._save_prompt(task, base_prompt)
+            task["prompt_path"] = str(prompt_path)
+            self._audit(task_id, "running", "prompt_saved", detail=str(prompt_path))
+        except OSError as exc:
+            self._audit(task_id, "running", "prompt_error", detail=str(exc)[:1000])
         runs = 0
         tests_ok = False
         while runs < self.config.max_iterations:
@@ -649,6 +680,10 @@ class AgentOrchestrator:
                     "cost_rub": 0.0,
                     "cost_known": False,
                 }
+                task["opencode_output"] = {
+                    "stdout": "",
+                    "stderr": str(result["stderr"])[-4000:],
+                }
                 self._audit(task_id, "running", "opencode_error", detail=str(exc)[:1000])
             cost = float(result.get("cost_rub", 0.0) or 0.0)
             if cost <= 0:
@@ -656,7 +691,7 @@ class AgentOrchestrator:
             task["cost_so_far"] = round(float(task["cost_so_far"]) + cost, 5)
             task["engine"] = str(result.get("engine") or result.get("provider") or "")
             task["model"] = str(result.get("model") or "")
-            task["cost_known"] = bool(result.get("cost_known", result.get("cost_rub") is not None))
+            task["cost_known"] = bool(result.get("cost_known", False))
             stdout = str(result.get("stdout") or result.get("text") or "")
             raw = result.get("raw") if isinstance(result.get("raw"), dict) else {}
             stderr = str(result.get("stderr") or raw.get("stderr") or "")
@@ -674,6 +709,9 @@ class AgentOrchestrator:
                     "stdout": stdout[-3000:],
                     "stderr": stderr[-3000:],
                     "returncode": returncode,
+                    "engine": task.get("engine", ""),
+                    "model": task.get("model", ""),
+                    "cost_known": task.get("cost_known", False),
                 },
             )
             if self._check_watchdog(task):
@@ -882,8 +920,8 @@ class AgentOrchestrator:
             task["hot_reload"] = True
             task["skill_name"] = name
             task["summary"] = f"Навык «{name}» создан, проверен и подключён."
-            self._state(task, "done")
             task["terminal"] = True
+            self._state(task, "done")
             self._emit(
                 "info",
                 {
@@ -903,8 +941,8 @@ class AgentOrchestrator:
             f"Навык «{name}» применён, но не подтвердился после hot reload. "
             "Нужен перезапуск."
         )
-        self._state(task, "done")
         task["terminal"] = True
+        self._state(task, "done")
         self._emit(
             "info",
             {
@@ -936,6 +974,7 @@ class AgentOrchestrator:
             "agent_review",
             {
                 "id": task["id"],
+                "review": "review",
                 "diff": task["diff"],
                 "tests": {},
                 "tests_ok": True,
@@ -961,6 +1000,7 @@ class AgentOrchestrator:
             self._finish_abort(task, str(result.get("error") or "install отклонён"))
             return {"ok": False, **self._public(task)}
         task["summary"] = f"Скилл установлен: {result.get('installed', name)}"
+        task["terminal"] = True
         self._state(task, "done")
         self._emit("info", {"text": task["summary"]})
         return {"ok": True, **self._public(task)}
@@ -980,6 +1020,7 @@ class AgentOrchestrator:
             self._finish_abort(task, str(result.get("error") or "install отклонён"))
             return {"ok": False, **self._public(task)}
         task["summary"] = f"Скилл установлен: {result.get('installed', name)}"
+        task["terminal"] = True
         self._state(task, "done")
         self._emit("info", {"text": task["summary"]})
         return {"ok": True, **self._public(task)}
@@ -1019,8 +1060,8 @@ class AgentOrchestrator:
             task["id"], "applying", "apply_paths", task["cost_so_far"], detail=apply_commit
         )
         if terminal:
-            self._state(task, "done")
             task["terminal"] = True
+            self._state(task, "done")
         if emit:
             self._emit(
                 "info",
@@ -1044,6 +1085,7 @@ class AgentOrchestrator:
         task["abort_reason"] = str(reason)
         task["summary"] = f"Aborted: {reason}"
         task["tests_ok"] = False
+        task["terminal"] = True
         self._state(task, "aborted")
         self._emit(
             "info",

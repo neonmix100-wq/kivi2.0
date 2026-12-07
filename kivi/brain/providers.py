@@ -304,6 +304,44 @@ def _as_text(value: str | bytes | None) -> str:
     return str(value)
 
 
+def _model_from_text(text: str) -> str:
+    """Модель из строки CLI вида ``> build · model`` или ``build: model``."""
+    match = re.search(
+        r"(?:^|\n)\s*>?\s*build\s*[·:]\s*(\S+)",
+        _strip_ansi(str(text or "")),
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def _model_from_opencode_config() -> str:
+    """Прочитать модель из ~/.config/opencode/opencode.json без ключей/секретов."""
+    path = Path.home() / ".config" / "opencode" / "opencode.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+
+    def find(value: object) -> str:
+        if isinstance(value, dict):
+            for key in ("model", "modelID", "model_id"):
+                candidate = value.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    return candidate.strip()
+            for child in value.values():
+                found = find(child)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = find(child)
+                if found:
+                    return found
+        return ""
+
+    return find(data)
+
+
 def clean_opencode_stdout(raw: str | bytes | None) -> str:
     """Ответ модели из stdout: без служебных строк ("> ", "$ ") и пустых краёв."""
     text = _strip_ansi(_as_text(raw)).replace("\r\n", "\n").replace("\r", "\n")
@@ -477,12 +515,19 @@ class OpenCodeCLI:
                 f"opencode завершился с кодом {completed.returncode}: {detail}"
             )
 
-        model_match = re.search(r">\s*build\s*[·:]\s*(\S+)", stdout, flags=re.IGNORECASE)
-        model = model_match.group(1).strip() if model_match else ""
+        model = _model_from_text(stdout) or _model_from_text(stderr)
+        if not model:
+            model = _model_from_opencode_config()
         answer = clean_opencode_stdout(stdout)
         if not answer.strip():
+            logger.warning(
+                "opencode: empty_stdout (stderr={!r}, model={!r})",
+                stderr[:300],
+                model,
+            )
             raise ProviderUnavailable(
-                f"opencode ничего не вывел (папка {directory}, stderr: {stderr[:300]})"
+                "empty_stdout: opencode ничего не вывел "
+                f"(папка {directory}, stderr: {stderr[:300]})"
             )
 
         logger.info(
@@ -498,7 +543,8 @@ class OpenCodeCLI:
             "cost_rub": 0.0,
             "engine": "opencode",
             "model": model,
-            "cost_known": bool(model),
+            # Цена OpenCode номинальная/неизвестная: 0.0 не означает known.
+            "cost_known": False,
             "stdout": stdout,
             "raw": {
                 "returncode": completed.returncode,
