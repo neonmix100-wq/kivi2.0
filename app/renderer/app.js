@@ -9,6 +9,9 @@ const STATE_LABELS = {
   SPEAKING: 'говорю',
 };
 
+// Review-блок рисуем только для настоящих review-событий, не для auto_start.
+const REVIEW_STATES = new Set(['start', 'review', 'done', 'aborted', 'auto_blocked']);
+
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
@@ -312,7 +315,19 @@ function handleMessage(message) {
       setAgentState(`задача ${message.id || ''}: ${message.state || ''} · ${Number(message.cost_so_far || 0).toFixed(2)} ₽`);
       loadAgentTasks();
       break;
+    case 'agent_progress':
+      setAgentState(
+        `прогресс ${message.id || ''}: ${message.state || ''}` +
+          `${message.summary ? ' · ' + message.summary : ''}`
+      );
+      loadAgentTasks();
+      break;
     case 'agent_review':
+      if (!REVIEW_STATES.has(String(message.review || ''))) {
+        noteEvent(`agent_review без review-состояния: ${message.review || '—'}`);
+        loadAgentTasks();
+        break;
+      }
       showAgentReview(message);
       setAgentState(`review ${message.id || ''} · ${Number(message.cost || 0).toFixed(2)} ₽`);
       loadAgentTasks();
@@ -1004,6 +1019,8 @@ function loadAgentTasks() {
 
 function showAgentReview(payload) {
   if (!ui.agentReview) return;
+  const review = String(payload.review || '');
+  if (review && !REVIEW_STATES.has(review)) return;
   ui.agentReview.replaceChildren();
   ui.agentReview.hidden = false;
   const head = document.createElement('div');
