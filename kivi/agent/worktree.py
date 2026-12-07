@@ -122,7 +122,10 @@ class Worktree:
 
     def status_paths(self) -> list[str]:
         """Изменения только разрешённых путей, без memory/data/.env."""
-        result = self._git(["status", "--porcelain", "--", *ALLOWED_PATHS])
+        result = self._git(
+            ["status", "--porcelain", "--untracked-files=all", "--", *ALLOWED_PATHS],
+            cwd=str(self.root),
+        )
         result_lines: list[str] = []
         for line in str(getattr(result, "stdout", "") or "").splitlines():
             if not line.strip():
@@ -141,7 +144,7 @@ class Worktree:
     def diff(self) -> str:
         """Diff от base_sha, не от HEAD/рабочего дерева main."""
         base = self.base_sha or "HEAD"
-        result = self._git(["diff", base, "--", *ALLOWED_PATHS])
+        result = self._git(["diff", base, "--", *ALLOWED_PATHS], cwd=str(self.root))
         chunks = [str(getattr(result, "stdout", "") or "")]
         # untracked не входят в git diff: добавляем их содержимое вручную.
         for line in self.status_paths():
@@ -164,9 +167,11 @@ class Worktree:
 
     def commit(self, message: str) -> str:
         """Коммит только разрешённых путей; память/данные не попадают."""
-        self._git(["add", "--", *ALLOWED_PATHS])
-        self._git(["commit", "-m", str(message), "--", *ALLOWED_PATHS])
-        result = self._git(["rev-parse", "HEAD"])
+        self._git(["add", "--", *ALLOWED_PATHS], cwd=str(self.root))
+        self._git(
+            ["commit", "-m", str(message), "--", *ALLOWED_PATHS], cwd=str(self.root)
+        )
+        result = self._git(["rev-parse", "HEAD"], cwd=str(self.root))
         return str(getattr(result, "stdout", "") or "").strip()
 
     def apply_paths(self, message: str) -> str:

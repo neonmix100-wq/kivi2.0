@@ -20,3 +20,4 @@ smoke_agent_auto
 smoke_autolearn
 smoke_agent_prompt
 smoke_agent_gate
+smoke_worktree_git
