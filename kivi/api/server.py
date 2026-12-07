@@ -965,6 +965,7 @@ class ApiServer:
         source: str = "",
         auto: bool = False,
         scope: str = "skill",
+        missing: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return self.agent_service().start(
             kind,
@@ -973,6 +974,7 @@ class ApiServer:
             source=source,
             auto=bool(auto),
             scope=str(scope or "skill"),
+            missing=missing,
         )
 
     def agent_status(self, task_id: str = "") -> Any:

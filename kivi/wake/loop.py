@@ -1250,6 +1250,7 @@ class WakeLoop:
                     source=source,
                     auto=True,
                     scope="skill",
+                    missing=missing,
                 )
             except Exception as exc:  # noqa: BLE001 - обучение не должно ронять чат
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}

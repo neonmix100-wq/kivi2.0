@@ -186,6 +186,15 @@ def main() -> int:
             and api.calls[-1].get("kind") == "generate",
             str(api.calls[-1] if api.calls else None),
         )
+        forwarded = api.calls[-1].get("missing") if api.calls else None
+        ok &= check(
+            "missing передан в prompt",
+            isinstance(forwarded, list)
+            and bool(forwarded)
+            and forwarded[0].get("name") == NAME
+            and bool(forwarded[0].get("triggers")),
+            str(forwarded),
+        )
         ok &= check("chat-LLM не вызывался", think_calls == [], str(think_calls))
 
     print("\n--- 2) auto apply + hot_reload + undo ---")
